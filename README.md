@@ -15,7 +15,6 @@ Agentic tools in use: Codex and Gemini.
 - `similarity/` — REMatch similarity metrics, MACE batch optimization, and cluster/adsorbate structure-matching workflows.
 - `utilities/` — Standalone workflow runners, database conversion/pruning scripts, platform setup helpers (such as offline GPU venv builders), and workflow tests.
 - `gui_tools/` — Desktop GUI utilities (MACE trajectory screener).
-- `.agents/` — Agent orchestrator schemas, task templates, and local agent skills.
 
 ## Version control scope
 
