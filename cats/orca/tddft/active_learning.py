@@ -4,6 +4,7 @@ import copy
 import json
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+import time
 from math import isfinite
 from pathlib import Path
 import re
@@ -54,7 +55,7 @@ AL_RECOVERY_RESEED_MAX_FMAX = 1.0
 AL_PLATEAU_WINDOW = 10
 AL_PLATEAU_MAX_ENERGY_RANGE = 0.002
 AL_PLATEAU_MAX_UNCERTAINTY = 1.0e-4
-AL_PERIODIC_RESTART_EVERY = 30
+AL_PERIODIC_RESTART_EVERY = 25
 AL_LOCAL_OPTIMIZER_DEFAULT = "bfgs"
 AL_LOCAL_OPTIMIZERS = {
     "bfgs": BFGS,
@@ -224,14 +225,24 @@ def _training_frame_count(trainingset_path: Path) -> int | None:
         return None
 
 
-def _read_recent_training_frames(trainingset_path: Path, keep: int):
+def _prune_periodic_restart_frames(trainingset_path: Path, keep: int):
     try:
         with Trajectory(str(trainingset_path), "r") as trajectory:
-            start = max(0, len(trajectory) - max(1, int(keep)))
-            return [trajectory[index] for index in range(start, len(trajectory))]
+            all_frames = list(trajectory)
     except Exception as exc:
-        print(f"Warning: Failed to retain recent active-learning frames from {trainingset_path}: {exc}")
+        print(f"Warning: Failed to read active-learning frames from {trainingset_path}: {exc}")
         return []
+    if not all_frames:
+        return []
+    try:
+        from cats.trajectory_pruning import prune_training_frames
+
+        pruned = prune_training_frames(all_frames, min_frames=keep)
+        if pruned:
+            return pruned
+    except Exception as exc:
+        print(f"Warning: Failed to prune active-learning frames from {trainingset_path}: {exc}")
+    return all_frames[-max(1, int(keep)) :]
 
 
 def _write_training_frames(trainingset_path: Path, frames) -> None:
@@ -547,6 +558,49 @@ def _attach_charges_from_orca_output(atoms, orca_out: Path, *, label: str) -> No
         print(f"Warning: Failed to recover charges for {label} from {orca_out}: {exc}")
 
 
+class _LoggingCalcProxy:
+    """Forward ASE calculator calls and log energy/fmax per DFT evaluation."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._last_logged_key = None
+        self._last_logged_at = time.monotonic()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def _maybe_log(self) -> None:
+        results = getattr(self._inner, "results", None) or {}
+        energy = results.get("energy")
+        forces = results.get("forces")
+        if energy is None or forces is None:
+            return
+        fmax_val = max((float(fx) ** 2 + float(fy) ** 2 + float(fz) ** 2) ** 0.5 for fx, fy, fz in forces) if len(forces) else 0.0
+        key = (float(energy), round(fmax_val, 8))
+        if key != self._last_logged_key:
+            now_mono = time.monotonic()
+            dt = now_mono - self._last_logged_at
+            self._last_logged_key = key
+            self._last_logged_at = now_mono
+            ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            print(f"[AL-DFT] [{ts}] E={float(energy):.6f} eV, fmax={fmax_val:.6f} eV/A (dt={dt:.1f}s)", flush=True)
+
+    def get_potential_energy(self, target_atoms=None, *args, **kwargs):
+        val = self._inner.get_potential_energy(target_atoms, *args, **kwargs)
+        self._maybe_log()
+        return val
+
+    def get_forces(self, target_atoms=None, *args, **kwargs):
+        val = self._inner.get_forces(target_atoms, *args, **kwargs)
+        self._maybe_log()
+        return val
+
+    def calculate(self, target_atoms=None, *args, **kwargs):
+        val = self._inner.calculate(target_atoms, *args, **kwargs)
+        self._maybe_log()
+        return val
+
+
 def active_learning_step(
     atoms,
     calc,
@@ -619,7 +673,7 @@ def active_learning_step(
             or training_frame_count < restart_every
         ):
             return None
-        retained_frames = _read_recent_training_frames(trainingset_path, min_data)
+        retained_frames = _prune_periodic_restart_frames(trainingset_path, min_data)
         if not retained_frames:
             return None
         archive_dir = _archive_localal_state(
@@ -633,7 +687,7 @@ def active_learning_step(
         print(
             "Active learning restart: "
             f"archived {training_frame_count} frames in {archive_dir}; "
-            f"retained the latest {len(retained_frames)} DFT-evaluated frames."
+            f"retained {len(retained_frames)} pruned DFT-evaluated frames."
         )
         return trainingset_path
 
@@ -714,7 +768,7 @@ def active_learning_step(
 
         return LocalAL(
             atoms=atoms,
-            ase_calc=calc,
+            ase_calc=_LoggingCalcProxy(calc),
             unc_convergence=float(unc_convergence),
             local_opt=local_opt_class,
             local_opt_kwargs=local_kwargs,
@@ -1407,10 +1461,21 @@ class ScanThenEngradProxy(Calculator):
         if self.previous_choice is not None:
             self._load_reference()
             all_states = self._track_states(tracking_df)
-            candidates = self.state_tracker.filter_energy_window(
-                float(self.reference_point.energy_ev),
-                all_states,
-            )
+            ref_ev = float(self.reference_point.energy_ev)
+            try:
+                candidates = self.state_tracker.filter_energy_window(ref_ev, all_states)
+            except RuntimeError:
+                valid = [
+                    s for s in all_states
+                    if isfinite(float(s.get("energy_ev") or 0.0)) and float(s.get("energy_ev") or 0.0) > 0.0
+                ]
+                if not valid:
+                    raise
+                candidates = sorted(valid, key=lambda s: abs(float(s["energy_ev"]) - ref_ev))[:8]
+                print(
+                    f"State tracking: no states within +/-{self.state_tracker.energy_window_ev:g} eV of "
+                    f"{ref_ev:.3f} eV; falling back to {len(candidates)} nearest-energy states for NTO overlap."
+                )
             candidate_states = [int(item["state"]) for item in candidates]
             candidate_cubes = generate_state_cubes(
                 scan_dir,

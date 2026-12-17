@@ -60,7 +60,12 @@ def backfill_ct_plots_task(charge_transfer_run_id: int) -> dict:
         }
     source_run_id = int(summary.get("source_run_id") or ct_run.pk)
     source_run = WorkflowRun.objects.get(pk=source_run_id)
-    _ingest_summary_payload(run=ct_run, summary=summary, source_artifact=summary_artifact)
+    _ingest_summary_payload(
+        run=ct_run,
+        summary=summary,
+        source_artifact=summary_artifact,
+        render_ct_plots=False,
+    )
     artifacts = write_ct_plot_artifacts(source_run)
     return {
         "charge_transfer_run_id": ct_run.pk,

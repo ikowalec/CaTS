@@ -20,11 +20,11 @@ def test_dashboard_quick_access_shows_sync_hpc_jobs_button(client):
 def test_dashboard_sync_hpc_jobs_executes_sync(client, monkeypatch):
     calls = []
 
-    def fake_sync_hpc_jobs():
+    def fake_delay():
         calls.append("sync")
-        return {"checked": 10, "updated": 2}
+        return SimpleNamespace(id="sync-task-1")
 
-    monkeypatch.setattr("ingest.services.sync_hpc_jobs", fake_sync_hpc_jobs)
+    monkeypatch.setattr("jobs.tasks.sync_hpc_jobs_task.delay", fake_delay)
 
     resp = client.post("/sync-hpc-jobs/", follow=True)
 
@@ -32,18 +32,18 @@ def test_dashboard_sync_hpc_jobs_executes_sync(client, monkeypatch):
     assert resp.redirect_chain == [("/", 302)]
     assert calls == ["sync"]
     content = resp.content.decode("utf-8", errors="replace")
-    assert "HPC jobs synced successfully! Checked 10 jobs, updated 2." in content
+    assert "HPC job sync queued as Celery task sync-task-1." in content
 
 
 @pytest.mark.django_db
 def test_dashboard_sync_hpc_jobs_reports_failure(client, monkeypatch):
     calls = []
 
-    def fake_sync_hpc_jobs():
+    def fake_delay():
         calls.append("sync")
         raise RuntimeError("sync connection failed")
 
-    monkeypatch.setattr("ingest.services.sync_hpc_jobs", fake_sync_hpc_jobs)
+    monkeypatch.setattr("jobs.tasks.sync_hpc_jobs_task.delay", fake_delay)
 
     resp = client.post("/sync-hpc-jobs/", follow=True)
 
@@ -58,11 +58,11 @@ def test_dashboard_sync_hpc_jobs_reports_failure(client, monkeypatch):
 def test_dashboard_sync_hpc_jobs_handles_get_request(client, monkeypatch):
     calls = []
 
-    def fake_sync_hpc_jobs():
+    def fake_delay():
         calls.append("sync")
-        return {"checked": 5, "updated": 1}
+        return SimpleNamespace(id="sync-task-2")
 
-    monkeypatch.setattr("ingest.services.sync_hpc_jobs", fake_sync_hpc_jobs)
+    monkeypatch.setattr("jobs.tasks.sync_hpc_jobs_task.delay", fake_delay)
 
     resp = client.get("/sync-hpc-jobs/", follow=True)
 
@@ -70,6 +70,6 @@ def test_dashboard_sync_hpc_jobs_handles_get_request(client, monkeypatch):
     assert resp.redirect_chain == [("/", 302)]
     assert calls == ["sync"]
     content = resp.content.decode("utf-8", errors="replace")
-    assert "HPC jobs synced successfully! Checked 5 jobs, updated 1." in content
+    assert "HPC job sync queued as Celery task sync-task-2." in content
 
 

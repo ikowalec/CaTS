@@ -194,6 +194,24 @@ def _run_energy_ev(run: WorkflowRun) -> Decimal | None:
     return None
 
 
+def _run_charge(run: WorkflowRun) -> int:
+    metadata = run.metadata if isinstance(run.metadata, dict) else {}
+    submission = metadata.get("submission")
+    raw_charge = submission.get("system_charge") if isinstance(submission, dict) else None
+    if raw_charge is None:
+        raw_charge = metadata.get("system_charge")
+    if raw_charge is not None:
+        try:
+            return int(raw_charge)
+        except (TypeError, ValueError):
+            pass
+    if run.reference_nanocluster_id is not None and run.reference_nanocluster is not None:
+        return int(run.reference_nanocluster.charge)
+    if run.reference_adsorbate_id is not None and run.reference_adsorbate is not None:
+        return int(run.reference_adsorbate.charge)
+    return 0
+
+
 def _run_cluster_fragment_energy_ev(run: WorkflowRun) -> Decimal | None:
     value_eV = _property_value_float(run, name="final_cluster_single_point_energy_eV", unit="eV")
     if value_eV is not None:
@@ -1055,6 +1073,16 @@ def _pick_component_combo_from_hints(system_run: WorkflowRun) -> dict[str, objec
             "system_formula": system_formula,
             "system_energy_eV": system_energy,
         }
+    total_ref_charge = Fraction(_run_charge(cluster.run), 1) + sum(
+        Fraction(_run_charge(component.candidate.run), 1) * component.stoich_factor
+        for component in components
+    )
+    if total_ref_charge != Fraction(_run_charge(system_run), 1):
+        return {
+            "status": "missing_reference_match",
+            "system_formula": system_formula,
+            "system_energy_eV": system_energy,
+        }
 
     total_scaled_adsorbate_energy = _quantize_energy(sum(component.scaled_energy_eV for component in components))
     reference_energy = _quantize_energy(cluster.energy_eV + total_scaled_adsorbate_energy)
@@ -1111,6 +1139,7 @@ def _pick_component_pair(system_run: WorkflowRun) -> dict[str, object]:
             "system_energy_eV": system_energy,
         }
 
+    system_charge = Fraction(_run_charge(system_run), 1)
     best: tuple[
         tuple[int, float, float, int, int],
         _ReferenceCandidate,
@@ -1120,7 +1149,9 @@ def _pick_component_pair(system_run: WorkflowRun) -> dict[str, object]:
         Fraction,
     ] | None = None
     for cluster in cluster_candidates:
+        cluster_charge = Fraction(_run_charge(cluster.run), 1)
         for adsorbate in adsorbate_candidates:
+            ads_charge = Fraction(_run_charge(adsorbate.run), 1)
             for cluster_variant in cluster.variants:
                 for adsorbate_variant in adsorbate.variants:
                     adsorbate_factor = _adsorbate_stoich_factor(
@@ -1129,6 +1160,8 @@ def _pick_component_pair(system_run: WorkflowRun) -> dict[str, object]:
                         adsorbate_counts=adsorbate_variant.counts,
                     )
                     if adsorbate_factor is None:
+                        continue
+                    if cluster_charge + ads_charge * adsorbate_factor != system_charge:
                         continue
 
                     diatomic_bonus = 1 if _is_homonuclear_diatomic(adsorbate_variant.counts) else 0

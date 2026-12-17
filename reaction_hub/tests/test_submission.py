@@ -2763,3 +2763,391 @@ def test_submit_slurm_workflow_run_falcon_large_system_uses_96_orca_cpus():
     assert 'os.environ.get("WORKFLOW_TASKS_PER_NODE", 96)' in wrapper_script
 
 
+def test_falcon_partition_queue_limits_and_squeue_queries():
+    from jobs.submission import _active_qos_job_count
+
+    expected = {
+        "htc_genoa": 10,
+        "htc_rome": 40,
+        "compute": 3,
+        "compute_rome": 9,
+        "highmem": 2,
+        "dev": 2,
+        "gpu_shared": 2,
+        "gpu_h100": 2,
+        "gpu_h200": 2,
+        "gpu_l40s": 4,
+        "gpu_v100": 3,
+        "gpu_v100_dev": 2,
+    }
+    for part, limit in expected.items():
+        assert _submission_queue_limit("", part) == limit
+
+    commands = []
+
+    class _Client:
+        def exec_checked(self, cmd):
+            commands.append(cmd)
+            return "101\n102\n"
+
+    assert _active_qos_job_count(_Client(), username="user1", qos="", partition="htc_rome") == 2
+    assert "--partition htc_rome" in commands[-1]
+    assert _active_qos_job_count(_Client(), username="user1", qos="", partition="gpu_h100") == 2
+    assert "--partition gpu_h100,gpu_h200" in commands[-1]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("partition", "tasks_per_node", "expected_mem", "expected_mem_per_cpu"),
+    [
+        ("htc_genoa", 48, "180G", 2625),
+        ("htc_genoa", 96, "360G", 5250),
+        ("compute", 192, "720G", 10500),
+        ("htc_rome", 32, "120G", 2625),
+        ("compute_rome", 64, "240G", 3500),
+    ],
+)
+def test_falcon_dynamic_slurm_memory_scales_with_partition_cpu_ratio(
+    partition, tasks_per_node, expected_mem, expected_mem_per_cpu
+):
+    from references.models import CalculationSettingsProfile
+    from workflows.models import WorkflowDefinition, WorkflowRun
+
+    profile = CalculationSettingsProfile.objects.create(
+        name=f"falcon_mem_{partition}_{tasks_per_node}",
+        xc_functional="CAM-B3LYP",
+        basis_set="LANL2DZ",
+    )
+    workflow = WorkflowDefinition.objects.create(
+        name=f"wf_falcon_mem_{partition}_{tasks_per_node}",
+        code_path="cats/working_directory/tddft_active_learning_workflow.py",
+    )
+    system = HPCSystem.objects.create(
+        name="FALCON", scheduler_type="slurm", host="falcon", username="user123"
+    )
+    fake_client = _FakeSSHClient()
+    xyz_20 = "20\nAu20\n" + "\n".join(f"Au {i} 0 0" for i in range(20)) + "\n"
+
+    result = submit_slurm_workflow_run(
+        workflow=workflow,
+        hpc_system=system,
+        settings_profile=profile,
+        run_name=f"mem_scale_{partition}_{tasks_per_node}",
+        structure_xyz=xyz_20,
+        remote_runs_root="/shared/home1/$USER/reaction_hub_runs",
+        scratch_base="/scratch/PROJECT/$USER",
+        account="FALCON_SLURM_ACCOUNT",
+        partition=partition,
+        qos="",
+        walltime="12:00:00",
+        nodes=1,
+        tasks_per_node=tasks_per_node,
+        cpus_per_task=1,
+        module_loads=["Python/3.11.5-GCCcore-13.2.0", "ORCA"],
+        venv_activate_path="/scratch/PROJECT/shared/venv/mace_venv/bin/activate",
+        pythonpath_entries=["/scratch/PROJECT/shared/software/github/cplas"],
+        fmax=0.01,
+        n_iter=1,
+        use_tddft_optimisation=False,
+        run_mode="single_optimisation",
+        qm_backend="orca",
+        submitted_by="tester",
+        ssh_client_factory=lambda: fake_client,
+    )
+
+    run = WorkflowRun.objects.get(pk=result.workflow_run_id)
+    remote_dir = f"/shared/home1/user123/reaction_hub_runs/mem_scale_{partition}_{tasks_per_node}"
+    submit_script = fake_client.sftp.files_written[f"{remote_dir}/submit_workflow.sh"]
+    assert run.metadata["submission"]["slurm_memory"] == expected_mem
+    assert f"#SBATCH --mem={expected_mem}" in submit_script
+    assert run.metadata["submission"]["qm_backend_settings"]["memory_per_cpu_mb"] == expected_mem_per_cpu
+
+
+@pytest.mark.django_db
+def test_falcon_dynamic_slurm_memory_respects_per_cpu_gb_setting(settings):
+    from references.models import CalculationSettingsProfile
+    from workflows.models import WorkflowDefinition, WorkflowRun
+
+    settings.REACTION_HUB_SUBMIT_FALCON_MEMORY_PER_CPU_GB = 2
+    profile = CalculationSettingsProfile.objects.create(
+        name="falcon_mem_2g", xc_functional="CAM-B3LYP", basis_set="LANL2DZ"
+    )
+    workflow = WorkflowDefinition.objects.create(
+        name="wf_falcon_mem_2g", code_path="cats/working_directory/tddft_active_learning_workflow.py"
+    )
+    system = HPCSystem.objects.create(
+        name="FALCON", scheduler_type="slurm", host="falcon", username="user123"
+    )
+    fake_client = _FakeSSHClient()
+    xyz_20 = "20\nAu20\n" + "\n".join(f"Au {i} 0 0" for i in range(20)) + "\n"
+
+    result = submit_slurm_workflow_run(
+        workflow=workflow,
+        hpc_system=system,
+        settings_profile=profile,
+        run_name="mem_scale_2g_48",
+        structure_xyz=xyz_20,
+        remote_runs_root="/shared/home1/$USER/reaction_hub_runs",
+        scratch_base="/scratch/PROJECT/$USER",
+        account="FALCON_SLURM_ACCOUNT",
+        partition="htc_genoa",
+        qos="",
+        walltime="12:00:00",
+        nodes=1,
+        tasks_per_node=48,
+        cpus_per_task=1,
+        module_loads=["Python/3.11.5-GCCcore-13.2.0", "ORCA"],
+        venv_activate_path="/scratch/PROJECT/shared/venv/mace_venv/bin/activate",
+        pythonpath_entries=["/scratch/PROJECT/shared/software/github/cplas"],
+        n_iter=1,
+        use_tddft_optimisation=False,
+        run_mode="single_optimisation",
+        qm_backend="orca",
+        ssh_client_factory=lambda: fake_client,
+    )
+
+    run = WorkflowRun.objects.get(pk=result.workflow_run_id)
+    assert run.metadata["submission"]["slurm_memory"] == "96G"
+
+
+@pytest.mark.django_db
+def test_nonblocking_queue_capacity_raises_immediately_when_full():
+    from jobs.submission import QueueCapacityUnavailable, nonblocking_queue_capacity
+    from references.models import CalculationSettingsProfile
+    from workflows.models import WorkflowDefinition
+
+    profile = CalculationSettingsProfile.objects.create(
+        name="falcon_queue_full", xc_functional="CAM-B3LYP", basis_set="LANL2DZ"
+    )
+    workflow = WorkflowDefinition.objects.create(
+        name="wf_falcon_queue_full", code_path="cats/working_directory/tddft_active_learning_workflow.py"
+    )
+    system = HPCSystem.objects.create(
+        name="FALCON", scheduler_type="slurm", host="falcon", username="user123"
+    )
+
+    class _FullQueueClient(_FakeSSHClient):
+        def exec_checked(self, command):
+            if "squeue" in command:
+                return "\n".join(str(i) for i in range(10)) + "\n"
+            return super().exec_checked(command)
+
+    with nonblocking_queue_capacity():
+        with pytest.raises(QueueCapacityUnavailable, match="htc_genoa"):
+            submit_slurm_workflow_run(
+                workflow=workflow,
+                hpc_system=system,
+                settings_profile=profile,
+                run_name="falcon_queue_full_run",
+                structure_xyz="1\nH\nH 0 0 0\n",
+                remote_runs_root="/shared/home1/$USER/reaction_hub_runs",
+                scratch_base="/scratch/PROJECT/$USER",
+                account="FALCON_SLURM_ACCOUNT",
+                partition="htc_genoa",
+                qos="",
+                walltime="12:00:00",
+                nodes=1,
+                tasks_per_node=48,
+                cpus_per_task=1,
+                module_loads=["Python/3.11.5-GCCcore-13.2.0", "ORCA"],
+                venv_activate_path="/scratch/PROJECT/shared/venv/mace_venv/bin/activate",
+                pythonpath_entries=["/scratch/PROJECT/shared/software/github/cplas"],
+                n_iter=1,
+                use_tddft_optimisation=False,
+                run_mode="single_optimisation",
+                qm_backend="orca",
+                ssh_client_factory=_FullQueueClient,
+            )
+
+
+def test_stage_remote_run_files_via_stdin_stages_in_one_call():
+    import base64
+    from types import SimpleNamespace
+    from jobs.submission import _stage_remote_run_files_via_stdin
+
+    calls = []
+
+    class _RunClient:
+        bash_path = "bash"
+
+        def run(self, command, *, input_text=None, force_tty=None):
+            calls.append((command, input_text, force_tty))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    _stage_remote_run_files_via_stdin(
+        ssh_client=_RunClient(),
+        remote_run_dir="/shared/home1/user/run1",
+        wrapper_filename="run_workflow_submit.py",
+        submit_filename="submit_workflow.sh",
+        structure_text="1\nH\nH 0 0 0\n",
+        structure_rel_path="input_structure.extxyz",
+        wrapper_script="print('ok')\n",
+        submission_script="#!/bin/bash\n",
+        extra_remote_files={"sub/extra.txt": "hi"},
+    )
+    assert len(calls) == 1
+    cmd, payload_b64, force_tty = calls[0]
+    assert cmd == "base64 -d | bash --noprofile --norc -s"
+    assert force_tty is False
+    assert "\n" not in payload_b64 and "\r" not in payload_b64
+    script = base64.b64decode(payload_b64).decode("utf-8")
+    assert "\r" not in script
+    assert "exit 32" in script
+    assert "chmod 755 /shared/home1/user/run1/submit_workflow.sh" in script
+    assert "/shared/home1/user/run1/sub/extra.txt" in script
+
+
+@pytest.mark.django_db
+def test_submit_slurm_workflow_run_cirrus_profile_and_multi_node_exclusive():
+    profile = CalculationSettingsProfile.objects.create(
+        name="cirrus_pbe0",
+        xc_functional="PBE0",
+        basis_set="LANL2DZ",
+    )
+    workflow = WorkflowDefinition.objects.create(
+        name="wf_submit_orca_cirrus",
+        code_path="cats/working_directory/tddft_active_learning_workflow.py",
+    )
+    system = HPCSystem.objects.create(
+        name="CIRRUS",
+        scheduler_type="slurm",
+        host="cirrus.example.invalid",
+        username="user",
+    )
+    fake_client = _FakeSSHClient()
+
+    submit_slurm_workflow_run(
+        workflow=workflow,
+        hpc_system=system,
+        settings_profile=profile,
+        run_name="cirrus_test_run",
+        structure_xyz="2\nH2\nH 0 0 0\nH 0 0 0.74\n",
+        remote_runs_root="/work/PROJECT/GROUP/{username}/reaction_hub_runs",
+        scratch_base="/scratch/PROJECT/GROUP",
+        account="",
+        partition="standard",
+        qos="standard",
+        walltime="24:00:00",
+        nodes=1,
+        tasks_per_node=288,
+        cpus_per_task=1,
+        module_loads=["epcc-setup-env", "cray-python", "orca/6.0.0"],
+        venv_activate_path="/work/PROJECT/GROUP/user/2025/12.December/soap_venv/bin/activate",
+        pythonpath_entries=["/work/PROJECT/GROUP/old/cplas"],
+        n_iter=1,
+        use_tddft_optimisation=False,
+        run_mode="single_optimisation",
+        qm_backend="orca",
+        submitted_by="tester",
+        ssh_client_factory=lambda: fake_client,
+    )
+
+    remote_dir = "/epccfs/PROJECT/GROUP/user/reaction_hub_runs/cirrus_test_run"
+    submit_script = fake_client.sftp.files_written[f"{remote_dir}/submit_workflow.sh"]
+    assert "#SBATCH --nodes=1" in submit_script
+    assert "#SBATCH --tasks-per-node=288" in submit_script
+    assert "#SBATCH --account=SLURM_ACCOUNT" in submit_script
+    assert "export WORKFLOW_TASKS_PER_NODE=288" in submit_script
+    assert "module load orca/6.1.1" in submit_script
+    assert ". /epccfs/PROJECT/GROUP/user/software/cats_venv/bin/activate" in submit_script
+    assert "export ORCADIR=/work/y07/shared/cirrus-ex/cirrus-ex-software/apps/core/orca/6.1.1" in submit_script
+    assert "export MULTIWFN_DIR=/epccfs/PROJECT/GROUP/user/software/Multiwfn_3.8/Multiwfn_noGUI" in submit_script
+    assert "export Multiwfnpath=/epccfs/PROJECT/GROUP/user/software/Multiwfn_3.8" in submit_script
+    assert "export OMP_NUM_THREADS=1" in submit_script
+    assert "export SLURM_CPU_FREQ_REQ=3700000" in submit_script
+    assert "export PYTHONPATH=/epccfs/PROJECT/GROUP/user/software/github/cplas" in submit_script
+    assert "export PYTHONPATH=/epccfs/PROJECT/GROUP/user/software/CatLearn" in submit_script
+    assert 'TEMP_DIRECTORY="/epccfs/PROJECT/GROUP/$USER/scratch/$SLURM_JOB_ID"' in submit_script
+    assert "SLURM_CPU_FREQ_REQ=2250000" not in submit_script
+
+
+@pytest.mark.django_db
+def test_job_submit_view_includes_cirrus_prefill_and_presets(client):
+    import json
+
+    resp = client.get("/jobs/submit/")
+    assert resp.status_code == 200
+    cirrus = HPCSystem.objects.get(name="CIRRUS")
+    assert cirrus.host == "cirrus.example.invalid"
+    assert cirrus.username == "user"
+
+    hpc_prefill = json.loads(resp.context["hpc_prefill_json"])
+    cirrus_prefill = hpc_prefill[str(cirrus.pk)]
+    assert cirrus_prefill["module_loads"] == "orca/6.1.1"
+    assert cirrus_prefill["venv_activate_path"] == "/epccfs/PROJECT/GROUP/user/software/cats_venv/bin/activate"
+    assert cirrus_prefill["remote_runs_root"] == "/epccfs/PROJECT/GROUP/user/reaction_hub_runs"
+    assert cirrus_prefill["scratch_base"] == "/epccfs/PROJECT/GROUP/$USER/scratch"
+    assert cirrus_prefill["pythonpath_entries"] == (
+        "/epccfs/PROJECT/GROUP/user/software/github/cplas\n"
+        "/epccfs/PROJECT/GROUP/user/software/CatLearn"
+    )
+    assert cirrus_prefill["account"] == "SLURM_ACCOUNT"
+    assert cirrus_prefill["tasks_per_node"] == "288"
+
+    slurm_presets = json.loads(resp.context["slurm_presets_json"])
+    assert slurm_presets[str(cirrus.pk)]["default"] == "cirrus_standard_24h"
+
+
+def test_cirrus_submission_queue_limits_match_docs(settings):
+    from jobs.submission import _submission_queue_limit
+
+    assert _submission_queue_limit("standard", "standard", hpc_key="CIRRUS") == 256
+    assert _submission_queue_limit("long", "standard", hpc_key="CIRRUS") == 128
+    assert _submission_queue_limit("highpriority", "highmem", hpc_key="CIRRUS") == 256
+    assert _submission_queue_limit("short", "standard", hpc_key="CIRRUS") == 2
+    assert _submission_queue_limit("lowpriority", "standard", hpc_key="CIRRUS") == 16
+    assert _submission_queue_limit("largescale", "standard", hpc_key="CIRRUS") == 4
+    assert _submission_queue_limit("reservation", "standard", hpc_key="CIRRUS") == 0
+
+    settings.REACTION_HUB_CIRRUS_STANDARD_QUEUE_MAX_JOBS = 999
+    assert _submission_queue_limit("standard", "standard", hpc_key="CIRRUS") == 256
+    settings.REACTION_HUB_CIRRUS_STANDARD_QUEUE_MAX_JOBS = 50
+    assert _submission_queue_limit("standard", "standard", hpc_key="CIRRUS") == 50
+
+
+@pytest.mark.django_db
+def test_submit_slurm_workflow_run_cirrus_rejects_multinode_orca():
+    profile = CalculationSettingsProfile.objects.create(
+        name="cirrus_orca_guard",
+        xc_functional="PBE0",
+        basis_set="LANL2DZ",
+    )
+    workflow = WorkflowDefinition.objects.create(
+        name="wf_cirrus_orca_guard",
+        code_path="cats/working_directory/tddft_active_learning_workflow.py",
+    )
+    system = HPCSystem.objects.create(
+        name="CIRRUS",
+        scheduler_type="slurm",
+        host="cirrus.example.invalid",
+        username="user",
+    )
+    with pytest.raises(ValueError, match="limited to 1 node"):
+        submit_slurm_workflow_run(
+            workflow=workflow,
+            hpc_system=system,
+            settings_profile=profile,
+            run_name="cirrus_orca_2n",
+            structure_xyz="2\nH2\nH 0 0 0\nH 0 0 0.74\n",
+            remote_runs_root="/epccfs/PROJECT/GROUP/user/reaction_hub_runs",
+            scratch_base="/epccfs/PROJECT/GROUP/$USER/scratch",
+            account="SLURM_ACCOUNT",
+            partition="standard",
+            qos="standard",
+            walltime="01:00:00",
+            nodes=2,
+            tasks_per_node=288,
+            cpus_per_task=1,
+            module_loads=["orca/6.1.1"],
+            venv_activate_path="",
+            pythonpath_entries=[],
+            n_iter=1,
+            use_tddft_optimisation=False,
+            run_mode="single_optimisation",
+            qm_backend="orca",
+            ssh_client_factory=_FakeSSHClient,
+        )
+
+
+
+

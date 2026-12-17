@@ -143,7 +143,9 @@ changing the environment. Review the database record as well.
 | `REACTION_HUB_SUBMIT_FALCON_REMOTE_RUNS_ROOT` | Remote path | Persistent run root. |
 | `REACTION_HUB_SUBMIT_FALCON_SCRATCH_BASE` | Remote path | Scratch execution base. |
 | `REACTION_HUB_SUBMIT_FALCON_DEFAULT_ACCOUNT` | Text | Falcon scheduler-account prefill. |
-| `REACTION_HUB_SUBMIT_FALCON_MEMORY` | Scheduler memory request | Memory passed to Falcon submission scripts. |
+| `REACTION_HUB_SUBMIT_FALCON_MEMORY` | Scheduler memory request | Optional override for Falcon `--mem` (blank = dynamic per-CPU scaling). |
+| `REACTION_HUB_SUBMIT_FALCON_MEMORY_PER_CPU_GB` | Float (GiB) | Optional per-CPU GiB override for dynamic Falcon `--mem` (`0` = node-proportional `720/192` Genoa / `240/64` Rome). |
+| `REACTION_HUB_FALCON_SSH_COOLDOWN_SECONDS` | Seconds | Minimum delay between sequential Falcon SSH submissions (default `15.0`). |
 
 ## Model selection
 
@@ -198,8 +200,12 @@ option.
 | Name | Role |
 | --- | --- |
 | `REACTION_HUB_ACTIVE_RESERVATIONS` | Internal reservation configuration. |
-| `REACTION_HUB_FALCON_DEV_QUEUE_MAX_JOBS` | Django-setting fallback for development queue capacity. |
-| `REACTION_HUB_FALCON_HTC_QUEUE_MAX_JOBS` | Django-setting fallback for Falcon throughput capacity. |
+| `REACTION_HUB_FALCON_DEV_QUEUE_MAX_JOBS` | Submission cap for `dev` partition (ARCCAWiki max 2). |
+| `REACTION_HUB_FALCON_HTC_QUEUE_MAX_JOBS` | Submission cap for `htc_genoa` partition (ARCCAWiki max 10). |
+| `REACTION_HUB_FALCON_HTC_ROME_QUEUE_MAX_JOBS` | Submission cap for `htc_rome` partition (ARCCAWiki max 40). |
+| `REACTION_HUB_FALCON_COMPUTE_QUEUE_MAX_JOBS` | Submission cap for `compute` partition (ARCCAWiki max 3). |
+| `REACTION_HUB_FALCON_COMPUTE_ROME_QUEUE_MAX_JOBS` | Submission cap for `compute_rome` partition (ARCCAWiki max 9). |
+| `REACTION_HUB_FALCON_HIGHMEM_QUEUE_MAX_JOBS` | Submission cap for `highmem` partition (ARCCAWiki max 2). |
 | `REACTION_HUB_LONG_QUEUE_MAX_JOBS` | Django-setting fallback for long queue capacity. |
 | `REACTION_HUB_STANDARD_QUEUE_MAX_JOBS` | Django-setting fallback for standard queue capacity. |
 | `REACTION_HUB_NEB_MACE_MODEL_PATH` | Django-setting prefill for NEB model selection. |

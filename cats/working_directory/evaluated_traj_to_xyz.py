@@ -23,15 +23,23 @@ TARGET_SETTINGS = {
 TARGET_BASIS_KEYWORDS = {"lanl2dz-mixed", "lanl2dz", "mixed", "mixed-lanl2dz"}
 METALS = {"Cu", "Au"}
 SKIP_PATH_PARTS = {"NEB"}
-MAX_FRAME_FMAX_EV_A = 50.0
-MAX_ABS_ENERGY_PER_ATOM_EV = 10000.0
-MAX_ENERGY_OUTLIER_PER_ATOM_EV = 100.0
-HIGH_FORCE_EV_A = 5.0
-HIGH_ENERGY_PER_ATOM_EV = 0.5
-MIN_ENERGY_CHANGE_PER_ATOM_EV = 0.02
-DEFAULT_SIMILARITY_THRESHOLD = 0.98
-MIN_PAIR_DISTANCE_RMSD_A = 0.08
-INTERMEDIATE_FRAMES = 5
+from cats.trajectory_pruning import (  # noqa: E402
+    DEFAULT_HIGH_ENERGY_PER_ATOM_EV as HIGH_ENERGY_PER_ATOM_EV,
+    DEFAULT_HIGH_FORCE_EV_A as HIGH_FORCE_EV_A,
+    DEFAULT_MAX_ABS_ENERGY_PER_ATOM_EV as MAX_ABS_ENERGY_PER_ATOM_EV,
+    DEFAULT_MAX_ENERGY_OUTLIER_PER_ATOM_EV as MAX_ENERGY_OUTLIER_PER_ATOM_EV,
+    DEFAULT_MAX_FRAME_FMAX_EV_A as MAX_FRAME_FMAX_EV_A,
+    DEFAULT_MAX_INTERMEDIATE_FRAMES as INTERMEDIATE_FRAMES,
+    DEFAULT_MIN_ENERGY_CHANGE_PER_ATOM_EV as MIN_ENERGY_CHANGE_PER_ATOM_EV,
+    DEFAULT_MIN_PAIR_DISTANCE_RMSD_A as MIN_PAIR_DISTANCE_RMSD_A,
+    DEFAULT_SIMILARITY_THRESHOLD,
+    HAS_REMATCH,
+    frame_energy_ev,
+    frame_fmax_ev_a,
+    pair_distance_rmsd,
+    screen_trajectory,
+    suggest_trajectory_threshold,
+)
 CONSTRAINT_WORDS = (
     "FixAtoms",
     "FixBond",
@@ -442,54 +450,6 @@ def in_prefixed_folder(root: Path, traj_path: Path, prefix: str | None) -> bool:
     return any(part.startswith(prefix) for part in traj_path.relative_to(root).parts[:-1])
 
 
-def pair_distance_rmsd(a, b) -> float:
-    if len(a) != len(b) or a.get_chemical_symbols() != b.get_chemical_symbols():
-        return float("inf")
-    if len(a) < 2:
-        return 0.0
-    delta = a.get_all_distances(mic=any(a.get_pbc())) - b.get_all_distances(mic=any(b.get_pbc()))
-    return float(np.sqrt(np.mean(delta * delta)))
-
-
-def suggest_trajectory_threshold(
-    soaps: dict[int, np.ndarray],
-    sensible_indices: list[int],
-    rematch_kernel,
-    fallback_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
-) -> float:
-    """Calculate trajectory-specific dynamic REMatch similarity threshold via elbow/percentile heuristic."""
-    if len(sensible_indices) <= 2 or rematch_kernel is None:
-        return fallback_threshold
-
-    ref_idx = sensible_indices[-1]
-    if ref_idx not in soaps:
-        return fallback_threshold
-
-    ref_soap = soaps[ref_idx]
-    sims = []
-    for idx in sensible_indices[:-1]:
-        if idx in soaps:
-            sim = float(rematch_kernel.create([ref_soap, soaps[idx]])[0, 1])
-            sims.append(sim)
-
-    if not sims:
-        return fallback_threshold
-
-    values = np.sort(np.asarray(sims, dtype=float))[::-1]
-    if len(values) == 1:
-        return float(values[0])
-
-    search_end = min(len(values) - 1, max(3, int(np.ceil(0.5 * len(values)))))
-    diffs = values[:search_end] - values[1 : search_end + 1]
-    best_idx = int(np.argmax(diffs))
-    best_gap = float(diffs[best_idx])
-    suggested = float(0.5 * (values[best_idx] + values[best_idx + 1]))
-    if best_gap < 1e-3:
-        suggested = float(np.percentile(values, 95))
-
-    return float(min(1.0 - 1e-6, max(0.0, suggested)))
-
-
 def selected_indices(
     images,
     reference_energy_per_atom: float | None = None,
@@ -510,104 +470,14 @@ def selected_indices(
             dict.fromkeys(round(i * (n_images - 1) / (n_selected - 1)) for i in range(n_selected))
         )
 
-    sensible = []
-    rejected = []
-    energies_per_atom = []
-    for index, atoms in enumerate(images):
-        ok, reason = sensible_frame(
-            atoms,
-            reference_energy_per_atom=reference_energy_per_atom,
-            max_abs_energy_per_atom=max_abs_energy_per_atom,
-        )
-        if not ok:
-            rejected.append(reason)
-            continue
-        sensible.append(index)
-        energy = frame_energy_ev(atoms)
-        if energy is not None and len(atoms):
-            energies_per_atom.append(float(energy) / len(atoms))
-    if not sensible:
-        return (), rejected
-
-    # Precompute SOAPs for sensible frames if REMatch available
-    soaps: dict[int, np.ndarray] = {}
-    rematch_kernel = None
-    if HAS_REMATCH and len(sensible) > 2:
-        try:
-            if shared_soap is None:
-                shared_soap = _build_shared_soap_descriptor([images[i] for i in sensible])
-            for index in sensible:
-                raw_soap = get_soap(images[index], soap_descriptor=shared_soap)
-                soaps[index] = normalize(raw_soap)
-            rematch_kernel = get_cached_rematch_kernel()
-        except Exception:
-            soaps = {}
-            rematch_kernel = None
-
-    # Determine dynamic per-trajectory similarity threshold or use fixed value
-    if similarity_threshold is None or similarity_threshold == "dynamic":
-        traj_threshold = suggest_trajectory_threshold(
-            soaps, sensible, rematch_kernel, fallback_threshold=DEFAULT_SIMILARITY_THRESHOLD
-        )
-    else:
-        traj_threshold = float(similarity_threshold)
-
-    energy_floor = min(energies_per_atom) if energies_per_atom else None
-    endpoint_indices = {sensible[0], sensible[-1]}
-    unusual = set()
-    ordinary = []
-    kept_so_far = [sensible[0]]
-    previous = sensible[0]
-    previous_energy = frame_energy_ev(images[previous])
-    for index in sensible[1:-1]:
-        atoms = images[index]
-        energy = frame_energy_ev(atoms)
-        energy_per_atom = None if energy is None or not len(atoms) else float(energy) / len(atoms)
-        fmax = frame_fmax_ev_a(atoms)
-        is_unusual = (
-            (fmax is not None and fmax >= HIGH_FORCE_EV_A)
-            or (
-                energy_floor is not None
-                and energy_per_atom is not None
-                and energy_per_atom - energy_floor >= HIGH_ENERGY_PER_ATOM_EV
-            )
-        )
-
-        if is_unusual:
-            unusual.add(index)
-            kept_so_far.append(index)
-            previous = index
-            previous_energy = energy
-            continue
-
-        # Similarity screening against already-kept structures (following deduplicate_atoms_by_similarity)
-        is_duplicate = False
-        if rematch_kernel is not None and index in soaps:
-            max_sim = max(
-                (float(rematch_kernel.create([soaps[index], soaps[k]])[0, 1]) for k in kept_so_far if k in soaps),
-                default=0.0,
-            )
-            if max_sim >= traj_threshold:
-                is_duplicate = True
-        else:
-            if pair_distance_rmsd(images[previous], atoms) < MIN_PAIR_DISTANCE_RMSD_A:
-                is_duplicate = True
-
-        previous_energy_per_atom = (
-            None
-            if previous_energy is None or not len(images[previous])
-            else float(previous_energy) / len(images[previous])
-        )
-        if is_duplicate and previous_energy_per_atom is not None and energy_per_atom is not None:
-            if abs(energy_per_atom - previous_energy_per_atom) >= MIN_ENERGY_CHANGE_PER_ATOM_EV:
-                is_duplicate = False
-
-        if not is_duplicate and len(ordinary) < INTERMEDIATE_FRAMES:
-            ordinary.append(index)
-            kept_so_far.append(index)
-            previous = index
-            previous_energy = energy
-    return tuple(sorted(endpoint_indices | unusual | set(ordinary))), rejected
+    kept_indices, rejected, _ = screen_trajectory(
+        list(images),
+        similarity_threshold=similarity_threshold,
+        max_abs_energy_per_atom_ev=max_abs_energy_per_atom,
+        reference_energy_per_atom=reference_energy_per_atom,
+        shared_soap=shared_soap,
+    )
+    return tuple(kept_indices), rejected
 
 
 def collect_images(
@@ -866,6 +736,8 @@ def main() -> None:
             f"see {args.audit}"
         )
 
+    for img in images:
+        img.info = {str(k): v for k, v in img.info.items()}
     write(args.output, images, format="extxyz")
     included = sum(1 for _, status, _ in audit if status == "included")
     skipped = len(audit) - included

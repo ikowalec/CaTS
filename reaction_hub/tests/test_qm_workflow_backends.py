@@ -71,6 +71,48 @@ def test_orca_tddft_calculator_enables_tda_explicitly(tmp_path: Path, monkeypatc
     assert "TDA TRUE" in str(captured[0]["orcablocks"])
 
 
+def test_orca_backend_propagates_dispersion_to_dft_engrad_and_tddft(tmp_path: Path, monkeypatch):
+    from cats.working_directory import tddft_active_learning_workflow as workflow
+
+    captured: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        workflow,
+        "get_orca_calculator",
+        lambda **kwargs: captured.append(kwargs) or "calculator",
+    )
+    backend = workflow._resolve_qm_workflow_backend("orca", {"dispersion": "D3"})
+    atoms = Atoms("H2", positions=[(0, 0, 0), (0, 0, 0.74)])
+
+    backend.make_dft_calculator(atoms, cpus=1, mem=1000, directory=tmp_path / "dft", solvent="Water")
+    backend.make_dft_force_calculator(atoms, cpus=1, mem=1000, directory=tmp_path / "engrad", solvent="vacuum")
+    backend.make_tddft_calculator(
+        atoms,
+        cpus=1,
+        mem=1000,
+        task="SP",
+        directory=tmp_path / "tddft",
+        nroots=10,
+        solvent="vacuum",
+    )
+
+    inputs = [str(item["orcasimpleinput"]) for item in captured]
+    assert all(" D3 " in f" {text} " for text in inputs)
+    assert "CPCM(Water)" in inputs[0]
+    assert "CPCM(" not in inputs[1]
+    assert "CPCM(" not in inputs[2]
+
+
+def test_orca_resolve_dispersion_keyword():
+    from cats.working_directory import tddft_active_learning_workflow as workflow
+
+    assert workflow._resolve_dispersion_keyword(None) is None
+    assert workflow._resolve_dispersion_keyword("off") is None
+    assert workflow._resolve_dispersion_keyword("d3") == "D3"
+    assert workflow._resolve_dispersion_keyword("D3ZERO") == "D3ZERO"
+    with pytest.raises(ValueError, match="Unsupported ORCA dispersion"):
+        workflow._resolve_dispersion_keyword("invalid_disp")
+
+
 def test_orca_does_not_restart_from_gbw_after_failed_calculation(tmp_path: Path):
     (tmp_path / "orca.gbw").write_bytes(b"truncated")
     (tmp_path / "initial.gbw").write_bytes(b"stale copied orbitals")

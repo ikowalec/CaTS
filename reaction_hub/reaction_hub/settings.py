@@ -289,6 +289,42 @@ REACTION_HUB_GPU_QUEUE_MAX_JOBS = min(
 REACTION_HUB_TASKFARM_QUEUE_MAX_JOBS = min(
     128, max(1, int(os.environ.get("REACTION_HUB_TASKFARM_QUEUE_MAX_JOBS", "128")))
 )
+REACTION_HUB_FALCON_HTC_QUEUE_MAX_JOBS = min(
+    10, max(1, int(os.environ.get("REACTION_HUB_FALCON_HTC_QUEUE_MAX_JOBS", "10")))
+)
+REACTION_HUB_FALCON_HTC_ROME_QUEUE_MAX_JOBS = min(
+    40, max(1, int(os.environ.get("REACTION_HUB_FALCON_HTC_ROME_QUEUE_MAX_JOBS", "40")))
+)
+REACTION_HUB_FALCON_COMPUTE_QUEUE_MAX_JOBS = min(
+    3, max(1, int(os.environ.get("REACTION_HUB_FALCON_COMPUTE_QUEUE_MAX_JOBS", "3")))
+)
+REACTION_HUB_FALCON_COMPUTE_ROME_QUEUE_MAX_JOBS = min(
+    9, max(1, int(os.environ.get("REACTION_HUB_FALCON_COMPUTE_ROME_QUEUE_MAX_JOBS", "9")))
+)
+REACTION_HUB_FALCON_HIGHMEM_QUEUE_MAX_JOBS = min(
+    2, max(1, int(os.environ.get("REACTION_HUB_FALCON_HIGHMEM_QUEUE_MAX_JOBS", "2")))
+)
+REACTION_HUB_FALCON_DEV_QUEUE_MAX_JOBS = min(
+    2, max(1, int(os.environ.get("REACTION_HUB_FALCON_DEV_QUEUE_MAX_JOBS", "2")))
+)
+REACTION_HUB_CIRRUS_STANDARD_QUEUE_MAX_JOBS = min(
+    256, max(1, _int_env("REACTION_HUB_CIRRUS_STANDARD_QUEUE_MAX_JOBS", 256))
+)
+REACTION_HUB_CIRRUS_LONG_QUEUE_MAX_JOBS = min(
+    128, max(1, _int_env("REACTION_HUB_CIRRUS_LONG_QUEUE_MAX_JOBS", 128))
+)
+REACTION_HUB_CIRRUS_HIGHPRIORITY_QUEUE_MAX_JOBS = min(
+    256, max(1, _int_env("REACTION_HUB_CIRRUS_HIGHPRIORITY_QUEUE_MAX_JOBS", 256))
+)
+REACTION_HUB_CIRRUS_SHORT_QUEUE_MAX_JOBS = min(
+    2, max(1, _int_env("REACTION_HUB_CIRRUS_SHORT_QUEUE_MAX_JOBS", 2))
+)
+REACTION_HUB_CIRRUS_LOWPRIORITY_QUEUE_MAX_JOBS = min(
+    16, max(1, _int_env("REACTION_HUB_CIRRUS_LOWPRIORITY_QUEUE_MAX_JOBS", 16))
+)
+REACTION_HUB_CIRRUS_LARGESCALE_QUEUE_MAX_JOBS = min(
+    4, max(1, _int_env("REACTION_HUB_CIRRUS_LARGESCALE_QUEUE_MAX_JOBS", 4))
+)
 REACTION_HUB_SHORT_QUEUE_POLL_SECONDS = max(
     1.0, _float_env("REACTION_HUB_SHORT_QUEUE_POLL_SECONDS", 30.0)
 )
@@ -427,6 +463,10 @@ REACTION_HUB_SUBMIT_MAX_AL_STEPS_PER_ITER = _optional_positive_int_env(
     "REACTION_HUB_SUBMIT_MAX_AL_STEPS_PER_ITER",
     default=None,
 )
+REACTION_HUB_SUBMIT_MAX_AL_STEPS_PER_ITER_SINGLE_OPTIMISATION = _optional_positive_int_env(
+    "REACTION_HUB_SUBMIT_MAX_AL_STEPS_PER_ITER_SINGLE_OPTIMISATION",
+    default=25,
+)
 REACTION_HUB_ACTIVE_RESERVATIONS: list[dict] = []
 REACTION_HUB_ASE_GUI_COMMAND = os.environ.get(
     "REACTION_HUB_ASE_GUI_COMMAND",
@@ -489,7 +529,7 @@ REACTION_HUB_SUBMIT_TRH408_SCRATCH_BASE = os.environ.get(
 )
 REACTION_HUB_PAUSE_TRH_GPU_SUBMISSIONS = _bool_env(
     "REACTION_HUB_PAUSE_TRH_GPU_SUBMISSIONS",
-    True,
+    False,
 )
 
 REACTION_HUB_SUBMIT_FALCON_HOST = os.environ.get(
@@ -535,10 +575,66 @@ REACTION_HUB_SUBMIT_FALCON_DEFAULT_ACCOUNT = os.environ.get(
     "REACTION_HUB_SUBMIT_FALCON_DEFAULT_ACCOUNT",
     "FALCON_SLURM_ACCOUNT",
 )
+REACTION_HUB_SUBMIT_FALCON_MEMORY_PER_CPU_GB = max(
+    0.0,
+    _float_env("REACTION_HUB_SUBMIT_FALCON_MEMORY_PER_CPU_GB", 0.0),
+)
 REACTION_HUB_SUBMIT_FALCON_MEMORY = os.environ.get(
     "REACTION_HUB_SUBMIT_FALCON_MEMORY",
-    "720G",
+    "",
+).strip()
+REACTION_HUB_FALCON_SSH_COOLDOWN_SECONDS = max(
+    0.0,
+    _float_env("REACTION_HUB_FALCON_SSH_COOLDOWN_SECONDS", 15.0),
 )
+REACTION_HUB_SUBMIT_CIRRUS_HOST = os.environ.get(
+    "REACTION_HUB_SUBMIT_CIRRUS_HOST",
+    "cirrus.example.invalid",
+).strip()
+REACTION_HUB_SUBMIT_CIRRUS_PORT = max(
+    1,
+    _int_env("REACTION_HUB_SUBMIT_CIRRUS_PORT", 22),
+)
+REACTION_HUB_SUBMIT_CIRRUS_USERNAME = os.environ.get(
+    "REACTION_HUB_SUBMIT_CIRRUS_USERNAME",
+    "user",
+).strip()
+REACTION_HUB_SUBMIT_CIRRUS_VENV_ACTIVATE_PATH = os.environ.get(
+    "REACTION_HUB_SUBMIT_CIRRUS_VENV_ACTIVATE_PATH",
+    "/epccfs/PROJECT/GROUP/user/software/cats_venv/bin/activate",
+).strip()
+REACTION_HUB_SUBMIT_CIRRUS_PYTHONPATH = _split_csv(
+    os.environ.get("REACTION_HUB_SUBMIT_CIRRUS_PYTHONPATH"),
+    default=[
+        "/epccfs/PROJECT/GROUP/user/software/github/cplas",
+        "/epccfs/PROJECT/GROUP/user/software/CatLearn",
+        "/epccfs/PROJECT/GROUP/user/software/github/carmm",
+    ],
+)
+REACTION_HUB_SUBMIT_CIRRUS_MODULES = _split_csv(
+    os.environ.get("REACTION_HUB_SUBMIT_CIRRUS_MODULES"),
+    default=["orca/6.1.1"],
+)
+REACTION_HUB_SUBMIT_CIRRUS_REMOTE_RUNS_ROOT = os.environ.get(
+    "REACTION_HUB_SUBMIT_CIRRUS_REMOTE_RUNS_ROOT",
+    "/epccfs/PROJECT/GROUP/user/reaction_hub_runs",
+).strip()
+REACTION_HUB_SUBMIT_CIRRUS_SCRATCH_BASE = os.environ.get(
+    "REACTION_HUB_SUBMIT_CIRRUS_SCRATCH_BASE",
+    "/epccfs/PROJECT/GROUP/$USER/scratch",
+).strip()
+REACTION_HUB_SUBMIT_CIRRUS_DEFAULT_ACCOUNT = os.environ.get(
+    "REACTION_HUB_SUBMIT_CIRRUS_DEFAULT_ACCOUNT",
+    "SLURM_ACCOUNT",
+).strip()
+REACTION_HUB_SUBMIT_CIRRUS_ORCA_DIR = os.environ.get(
+    "REACTION_HUB_SUBMIT_CIRRUS_ORCA_DIR",
+    "/epccfs/y07/shared/cirrus-ex/cirrus-ex-software/apps/core/orca/6.1.1",
+).strip()
+REACTION_HUB_SUBMIT_CIRRUS_MULTIWFN_BIN = os.environ.get(
+    "REACTION_HUB_SUBMIT_CIRRUS_MULTIWFN_BIN",
+    "/epccfs/PROJECT/GROUP/user/software/Multiwfn_3.8/Multiwfn_noGUI",
+).strip()
 REACTION_HUB_COADSORBATE_MACE_MODEL_PATH = str(
     os.environ.get("REACTION_HUB_COADSORBATE_MACE_MODEL_PATH", "")
 ).strip()
@@ -587,9 +683,61 @@ REACTION_HUB_SUBMIT_SLURM_PRESETS = _json_env(
             ],
         },
         "falcon": {
-            "default": "falcon_dev_1h",
+            "default": "falcon_htc_genoa_24h",
             "presets": [
                 {"id": "custom", "label": "Custom (manual)", "values": {}},
+                {
+                    "id": "falcon_htc_genoa_24h",
+                    "label": "FALCON HTC Genoa (24h, 48 CPUs, max 10 sub / 6 run)",
+                    "values": {
+                        "nodes": 1,
+                        "tasks_per_node": 48,
+                        "cpus_per_task": 1,
+                        "walltime": "24:00:00",
+                        "account": REACTION_HUB_SUBMIT_FALCON_DEFAULT_ACCOUNT,
+                        "partition": "htc_genoa",
+                        "qos": "",
+                    },
+                },
+                {
+                    "id": "falcon_htc_genoa_72h",
+                    "label": "FALCON HTC Genoa (72h, 48 CPUs, max 10 sub / 6 run)",
+                    "values": {
+                        "nodes": 1,
+                        "tasks_per_node": 48,
+                        "cpus_per_task": 1,
+                        "walltime": "72:00:00",
+                        "account": REACTION_HUB_SUBMIT_FALCON_DEFAULT_ACCOUNT,
+                        "partition": "htc_genoa",
+                        "qos": "",
+                    },
+                },
+                {
+                    "id": "falcon_htc_rome_24h",
+                    "label": "FALCON HTC Rome (24h, 32 CPUs, max 40 sub / 10 run)",
+                    "values": {
+                        "nodes": 1,
+                        "tasks_per_node": 32,
+                        "cpus_per_task": 1,
+                        "walltime": "24:00:00",
+                        "account": REACTION_HUB_SUBMIT_FALCON_DEFAULT_ACCOUNT,
+                        "partition": "htc_rome",
+                        "qos": "",
+                    },
+                },
+                {
+                    "id": "falcon_htc_rome_72h",
+                    "label": "FALCON HTC Rome (72h, 32 CPUs, max 40 sub / 10 run)",
+                    "values": {
+                        "nodes": 1,
+                        "tasks_per_node": 32,
+                        "cpus_per_task": 1,
+                        "walltime": "72:00:00",
+                        "account": REACTION_HUB_SUBMIT_FALCON_DEFAULT_ACCOUNT,
+                        "partition": "htc_rome",
+                        "qos": "",
+                    },
+                },
                 {
                     "id": "falcon_dev_1h",
                     "label": "FALCON Dev/Test (1h, dev)",
@@ -627,6 +775,51 @@ REACTION_HUB_SUBMIT_SLURM_PRESETS = _json_env(
                         "account": REACTION_HUB_SUBMIT_FALCON_DEFAULT_ACCOUNT,
                         "partition": "compute",
                         "qos": "",
+                    },
+                },
+            ],
+        },
+        "cirrus": {
+            "default": "cirrus_standard_24h",
+            "presets": [
+                {"id": "custom", "label": "Custom (manual)", "values": {}},
+                {
+                    "id": "cirrus_standard_24h",
+                    "label": "CIRRUS Standard (24h, 72 CPUs, 1 node, exclusive)",
+                    "values": {
+                        "nodes": 1,
+                        "tasks_per_node": 72,
+                        "cpus_per_task": 1,
+                        "walltime": "24:00:00",
+                        "account": REACTION_HUB_SUBMIT_CIRRUS_DEFAULT_ACCOUNT,
+                        "partition": "standard",
+                        "qos": "standard",
+                    },
+                },
+                {
+                    "id": "cirrus_long_96h",
+                    "label": "CIRRUS Long (96h, 72 CPUs, 1 node, exclusive)",
+                    "values": {
+                        "nodes": 1,
+                        "tasks_per_node": 72,
+                        "cpus_per_task": 1,
+                        "walltime": "96:00:00",
+                        "account": REACTION_HUB_SUBMIT_CIRRUS_DEFAULT_ACCOUNT,
+                        "partition": "standard",
+                        "qos": "long",
+                    },
+                },
+                {
+                    "id": "cirrus_serial_20m",
+                    "label": "CIRRUS Serial (20m, 1 CPU)",
+                    "values": {
+                        "nodes": 1,
+                        "tasks_per_node": 1,
+                        "cpus_per_task": 1,
+                        "walltime": "00:20:00",
+                        "account": REACTION_HUB_SUBMIT_CIRRUS_DEFAULT_ACCOUNT,
+                        "partition": "standard",
+                        "qos": "standard",
                     },
                 },
             ],

@@ -219,3 +219,13 @@ def test_workflow_ingest_artifact_sync_download(client, tmp_path, settings, monk
     task_res = ingest_artifact_from_hpc_task(run.pk, artifact.pk)
     assert task_res["ok"] is True
     assert task_res["already_cached"] is True
+
+
+@pytest.mark.django_db
+def test_restart_cancelled_job_task_marks_missing_job_not_ok():
+    from jobs.tasks import restart_cancelled_job_task
+
+    payload = restart_cancelled_job_task.run(999999)
+    assert payload["ok"] is False
+    assert payload["status_code"] == 302
+    assert payload["messages"] == ["Job was not found."]

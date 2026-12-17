@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 from datetime import datetime
 import os
 import re
@@ -7,7 +8,7 @@ import shlex
 import textwrap
 import uuid
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -26,8 +27,210 @@ from .models import HPCSystem, JobRecord, JobStatus
 
 _SBATCH_JOB_ID_RE = re.compile(r"Submitted\s+batch\s+job\s+(\d+)")
 _FALCON_DEFAULT_SLURM_MEMORY = "720G"
+_FALCON_DEFAULT_MEM_PER_CPU_GB = 0.0
 _NWCHEM_HSE06_XC = "xpbe96 1.0 xcampbe96 -0.25 cpbe96 1.0 srhfexch 0.25"
 _NWCHEM_HSE06_CAM = "0.11 cam_alpha 0.0 cam_beta 1.0"
+_NONBLOCKING_QUEUE_CAPACITY = contextvars.ContextVar("_NONBLOCKING_QUEUE_CAPACITY", default=False)
+_LAST_SSH_SUBMIT_MONOTONIC: dict[str, float] = {}
+
+# Per-partition specs from ARCCAWiki "Partitions on Falcon"
+_FALCON_PARTITION_SPECS: dict[str, dict[str, Any]] = {
+    "htc_genoa": {
+        "setting": "REACTION_HUB_FALCON_HTC_QUEUE_MAX_JOBS",
+        "max_submitted": 10,
+        "cpus_per_node": 192,
+        "max_mem_gb": 750,
+        "default_tasks_per_node": 48,
+    },
+    "htc_rome": {
+        "setting": "REACTION_HUB_FALCON_HTC_ROME_QUEUE_MAX_JOBS",
+        "max_submitted": 40,
+        "cpus_per_node": 64,
+        "max_mem_gb": 250,
+        "default_tasks_per_node": 32,
+    },
+    "compute": {
+        "setting": "REACTION_HUB_FALCON_COMPUTE_QUEUE_MAX_JOBS",
+        "max_submitted": 3,
+        "cpus_per_node": 192,
+        "max_mem_gb": 750,
+        "default_tasks_per_node": 192,
+    },
+    "compute_rome": {
+        "setting": "REACTION_HUB_FALCON_COMPUTE_ROME_QUEUE_MAX_JOBS",
+        "max_submitted": 9,
+        "cpus_per_node": 64,
+        "max_mem_gb": 250,
+        "default_tasks_per_node": 64,
+    },
+    "highmem": {
+        "setting": "REACTION_HUB_FALCON_HIGHMEM_QUEUE_MAX_JOBS",
+        "max_submitted": 2,
+        "cpus_per_node": 192,
+        "max_mem_gb": 1500,
+        "default_tasks_per_node": 48,
+    },
+    "dev": {
+        "setting": "REACTION_HUB_FALCON_DEV_QUEUE_MAX_JOBS",
+        "max_submitted": 2,
+        "cpus_per_node": 192,
+        "max_mem_gb": 750,
+        "default_tasks_per_node": 48,
+    },
+    "gpu_shared": {
+        "setting": "REACTION_HUB_FALCON_GPU_SHARED_QUEUE_MAX_JOBS",
+        "max_submitted": 2,
+        "squeue_partition": "gpu_h100,gpu_h200",
+    },
+    "gpu_h100": {
+        "setting": "REACTION_HUB_FALCON_GPU_SHARED_QUEUE_MAX_JOBS",
+        "max_submitted": 2,
+        "squeue_partition": "gpu_h100,gpu_h200",
+    },
+    "gpu_h200": {
+        "setting": "REACTION_HUB_FALCON_GPU_SHARED_QUEUE_MAX_JOBS",
+        "max_submitted": 2,
+        "squeue_partition": "gpu_h100,gpu_h200",
+    },
+    "gpu_l40s": {
+        "setting": "REACTION_HUB_FALCON_GPU_L40S_QUEUE_MAX_JOBS",
+        "max_submitted": 4,
+    },
+    "gpu_v100": {
+        "setting": "REACTION_HUB_FALCON_GPU_V100_QUEUE_MAX_JOBS",
+        "max_submitted": 3,
+    },
+    "gpu_v100_dev": {
+        "setting": "REACTION_HUB_FALCON_GPU_V100_DEV_QUEUE_MAX_JOBS",
+        "max_submitted": 2,
+    },
+}
+
+_QOS_QUEUE_LIMITS: dict[str, tuple[str, int]] = {
+    "short": ("REACTION_HUB_SHORT_QUEUE_MAX_JOBS", 4),
+    "serial": ("REACTION_HUB_SERIAL_QUEUE_MAX_JOBS", 8),
+    "long": ("REACTION_HUB_LONG_QUEUE_MAX_JOBS", 16),
+    "gpu-exc": ("REACTION_HUB_GPU_QUEUE_MAX_JOBS", 2),
+    "taskfarm": ("REACTION_HUB_TASKFARM_QUEUE_MAX_JOBS", 128),
+    "standard": ("REACTION_HUB_STANDARD_QUEUE_MAX_JOBS", 64),
+}
+
+_CIRRUS_QOS_QUEUE_LIMITS: dict[str, tuple[str, int]] = {
+    "standard": ("REACTION_HUB_CIRRUS_STANDARD_QUEUE_MAX_JOBS", 256),
+    "long": ("REACTION_HUB_CIRRUS_LONG_QUEUE_MAX_JOBS", 128),
+    "highpriority": ("REACTION_HUB_CIRRUS_HIGHPRIORITY_QUEUE_MAX_JOBS", 256),
+    "short": ("REACTION_HUB_CIRRUS_SHORT_QUEUE_MAX_JOBS", 2),
+    "lowpriority": ("REACTION_HUB_CIRRUS_LOWPRIORITY_QUEUE_MAX_JOBS", 16),
+    "largescale": ("REACTION_HUB_CIRRUS_LARGESCALE_QUEUE_MAX_JOBS", 4),
+}
+
+
+class QueueCapacityUnavailable(RuntimeError):
+    """Raised when an HPC queue/partition is at its configured submission limit."""
+
+
+@contextmanager
+def nonblocking_queue_capacity():
+    """Fail fast with QueueCapacityUnavailable inside worker tasks instead of sleeping."""
+    token = _NONBLOCKING_QUEUE_CAPACITY.set(True)
+    try:
+        yield
+    finally:
+        _NONBLOCKING_QUEUE_CAPACITY.reset(token)
+
+
+def _falcon_default_tasks_per_node(partition: str = "") -> int:
+    spec = _FALCON_PARTITION_SPECS.get(str(partition or "").strip().casefold(), {})
+    return int(spec.get("default_tasks_per_node") or 48)
+
+
+def _falcon_slurm_memory(cpus_per_node: int, partition: str = "") -> str:
+    """Compute Falcon --mem proportionally from node capacity (default 720/192 GiB/CPU)."""
+    spec = _FALCON_PARTITION_SPECS.get(str(partition or "").strip().casefold(), {})
+    node_cpus = max(1, int(spec.get("cpus_per_node") or 192))
+    node_max_mem_gb = int(spec.get("max_mem_gb") or 750)
+    safe_node_cap_gb = max(1, (node_max_mem_gb * 24) // 25)
+    configured_per_cpu = float(
+        getattr(
+            settings,
+            "REACTION_HUB_SUBMIT_FALCON_MEMORY_PER_CPU_GB",
+            _FALCON_DEFAULT_MEM_PER_CPU_GB,
+        )
+        or 0.0
+    )
+    if configured_per_cpu > 0:
+        target_gb = int(round(int(cpus_per_node) * configured_per_cpu))
+    else:
+        target_gb = (int(cpus_per_node) * safe_node_cap_gb) // node_cpus
+    bounded_gb = min(safe_node_cap_gb, max(1, target_gb))
+    return f"{bounded_gb}G"
+
+
+def _pace_falcon_ssh_submission(hpc_key: str) -> None:
+    if hpc_key != "falcon":
+        return
+    cooldown = float(getattr(settings, "REACTION_HUB_FALCON_SSH_COOLDOWN_SECONDS", 15.0) or 0.0)
+    if cooldown <= 0:
+        return
+    now = time.monotonic()
+    raw_last = os.environ.get("_RH_LAST_FALCON_SSH_AT", "")
+    try:
+        last = float(raw_last) if raw_last else None
+    except ValueError:
+        last = None
+    if last is not None and (now - last) < cooldown:
+        time.sleep(cooldown - (now - last))
+    os.environ["_RH_LAST_FALCON_SSH_AT"] = str(time.monotonic())
+
+
+def _stage_remote_run_files_via_stdin(
+    *,
+    ssh_client: Any,
+    remote_run_dir: str,
+    wrapper_filename: str,
+    submit_filename: str,
+    structure_text: str,
+    structure_rel_path: str,
+    wrapper_script: str,
+    submission_script: str,
+    extra_remote_files: dict[str, str] | None = None,
+) -> None:
+    """Stage run dir, files, and permissions in one non-TTY stdin SSH call."""
+    import base64
+
+    files = [
+        (normalize_run_path(f"{remote_run_dir}/{str(structure_rel_path or '').lstrip('/')}"), structure_text),
+        (f"{remote_run_dir}/{wrapper_filename}", wrapper_script),
+        (f"{remote_run_dir}/{submit_filename}", submission_script),
+    ]
+    for rel_path, content in (extra_remote_files or {}).items():
+        normalized_rel = normalize_run_path(rel_path).lstrip("/")
+        if normalized_rel:
+            files.append((str(PurePosixPath(remote_run_dir) / normalized_rel), content))
+    lines = [
+        "set -e",
+        f"if [ -e {_q(remote_run_dir)} ]; then echo 'Run directory already exists' >&2; exit 32; fi",
+        f"mkdir -p {_q(remote_run_dir)}",
+    ]
+    for path, content in files:
+        parent = str(PurePosixPath(path).parent)
+        if parent != remote_run_dir.rstrip("/"):
+            lines.append(f"mkdir -p {_q(parent)}")
+        if not content:
+            lines.append(f": > {_q(path)}")
+        else:
+            b64 = base64.b64encode(str(content).encode("utf-8")).decode("ascii")
+            lines.extend([f"base64 -d > {_q(path)} <<'__RH_B64_EOF__'", b64, "__RH_B64_EOF__"])
+    lines.append(f"chmod 755 {_q(f'{remote_run_dir}/{submit_filename}')}")
+    payload_b64 = base64.b64encode(("\n".join(lines) + "\n").encode("utf-8")).decode("ascii")
+    bash_path = getattr(ssh_client, "bash_path", "bash") or "bash"
+    bash_cmd = f"base64 -d | {bash_path} --noprofile --norc -s"
+    res = ssh_client.run(bash_cmd, input_text=payload_b64, force_tty=False)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        if res.returncode == 32:
+            raise RuntimeError(f"Remote command failed (32): {detail or 'Run directory already exists'}")
+        raise RuntimeError(f"Remote staging failed ({res.returncode}): {detail}")
 
 
 def _active_gpu_job_count(ssh_client: Any, *, username: str, partition: str = "gpu") -> int:
@@ -41,10 +244,14 @@ def _active_gpu_job_count(ssh_client: Any, *, username: str, partition: str = "g
 def _active_qos_job_count(ssh_client: Any, *, username: str, qos: str, partition: str = "") -> int:
     target_qos = str(qos or "").strip().casefold()
     target_part = str(partition or "").strip().casefold()
-    if target_part in {"htc_genoa", "dev"}:
+    part_spec = _FALCON_PARTITION_SPECS.get(target_part) or (
+        _FALCON_PARTITION_SPECS["gpu_shared"] if target_qos == "gpu_shared" else None
+    )
+    if part_spec is not None:
+        query_partition = str(part_spec.get("squeue_partition") or partition or target_part).strip()
         output = _exec_checked(
             ssh_client,
-            f"squeue --noheader --user {_q(username)} --partition {_q(partition)} --format=%i",
+            f"squeue --noheader --user {_q(username)} --partition {_q(query_partition)} --format=%i",
         )
         return sum(1 for line in output.splitlines() if line.strip())
     if target_qos in {"gpu", "gpu-exc", "gpu-shd"} or target_part == "gpu":
@@ -96,25 +303,23 @@ def _reservation_has_capacity(
     )
 
 
-def _submission_queue_limit(qos: str, partition: str = "") -> int:
+def _submission_queue_limit(qos: str, partition: str = "", hpc_key: str = "") -> int:
     part = str(partition or "").strip().casefold()
     queue = str(qos or "").strip().casefold()
-    if part == "htc_genoa" or queue == "htc_genoa":
-        return min(10, max(1, int(getattr(settings, "REACTION_HUB_FALCON_HTC_QUEUE_MAX_JOBS", 10))))
-    if part == "dev" or queue == "dev":
-        return min(2, max(1, int(getattr(settings, "REACTION_HUB_FALCON_DEV_QUEUE_MAX_JOBS", 2))))
-    if queue == "short":
-        return min(4, max(1, int(getattr(settings, "REACTION_HUB_SHORT_QUEUE_MAX_JOBS", 4))))
-    if queue == "serial":
-        return min(8, max(1, int(getattr(settings, "REACTION_HUB_SERIAL_QUEUE_MAX_JOBS", 8))))
-    if queue == "long":
-        return min(16, max(1, int(getattr(settings, "REACTION_HUB_LONG_QUEUE_MAX_JOBS", 16))))
-    if queue == "gpu-exc":
-        return min(2, max(1, int(getattr(settings, "REACTION_HUB_GPU_QUEUE_MAX_JOBS", 2))))
-    if queue == "taskfarm":
-        return min(128, max(1, int(getattr(settings, "REACTION_HUB_TASKFARM_QUEUE_MAX_JOBS", 128))))
-    if queue == "standard":
-        return min(64, max(1, int(getattr(settings, "REACTION_HUB_STANDARD_QUEUE_MAX_JOBS", 64))))
+    if str(hpc_key or "").strip().casefold() == "cirrus":
+        qos_spec = _CIRRUS_QOS_QUEUE_LIMITS.get(queue)
+        if qos_spec is not None:
+            setting_name, default_limit = qos_spec
+            return min(default_limit, max(1, int(getattr(settings, setting_name, default_limit))))
+        return 0
+    part_spec = _FALCON_PARTITION_SPECS.get(part) or _FALCON_PARTITION_SPECS.get(queue)
+    if part_spec is not None:
+        max_submitted = int(part_spec["max_submitted"])
+        return min(max_submitted, max(1, int(getattr(settings, part_spec["setting"], max_submitted))))
+    qos_spec = _QOS_QUEUE_LIMITS.get(queue)
+    if qos_spec is not None:
+        setting_name, default_limit = qos_spec
+        return min(default_limit, max(1, int(getattr(settings, setting_name, default_limit))))
     return 0
 
 
@@ -473,6 +678,98 @@ def _build_wrapper_script(
                 }}
                 Path("reaction_hub_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
                 raise SystemExit(0)
+            if density_analysis_only and density_analysis_config.get("nto_parentage"):
+                from cats.multiwfn.nto_overlap import chain_nto_mo_to_pristine, compute_nto_parentage, map_cluster_roots_to_complex, map_mo_overlaps
+                from cats.multiwfn.nto_overlap_viz import plot_mo_overlap_correlation
+                np_cfg = dict(density_analysis_config.get("nto_parentage") or {{}})
+                keep_cubes = bool(np_cfg.get("keep_cubes", False))
+                if str(np_cfg.get("direction") or "complex_to_cluster") == "cluster_to_complex":
+                    cdir_ref = np_cfg.get("pristine_mo_dir") or np_cfg["reference_dirs"].get("pristine_cluster") or np_cfg["reference_dirs"]["frozen_cluster"]
+                    parentage = map_cluster_roots_to_complex(
+                        cdir_ref,
+                        np_cfg["complex_dir"],
+                        output_dir=Path("density_analysis"),
+                        cluster_states=np_cfg.get("complex_states"),
+                        cluster_wavelength_window_nm=tuple(np_cfg.get("wavelength_window_nm") or (330.0, 400.0)),
+                        min_cluster_f=float(np_cfg.get("min_cluster_f") or 0.20),
+                        min_complex_ct_pct=float(np_cfg.get("min_complex_ct_pct") or 5.0),
+                        max_pairs=int(np_cfg.get("max_pairs") or 3),
+                        target_coverage=float(np_cfg.get("target_coverage") or 0.80),
+                        min_pair_weight=(None if np_cfg.get("min_pair_weight") is None else float(np_cfg["min_pair_weight"])),
+                        grid_quality=int(np_cfg.get("grid_quality") or 2),
+                        workers=int(np_cfg.get("workers") or 4),
+                        keep_cubes=keep_cubes,
+                    )
+                else:
+                    parentage = compute_nto_parentage(
+                        np_cfg["complex_dir"],
+                        np_cfg["reference_dirs"],
+                        output_dir=Path("density_analysis"),
+                        complex_states=np_cfg.get("complex_states"),
+                        reference_states=np_cfg.get("reference_states"),
+                        wavelength_window_nm=tuple(np_cfg.get("wavelength_window_nm") or (460.0, 570.0)),
+                        energy_buffer_ev=float(np_cfg.get("energy_buffer_ev") or 0.25),
+                        max_pairs=int(np_cfg.get("max_pairs") or 3),
+                        target_coverage=float(np_cfg.get("target_coverage") or 0.80),
+                        min_pair_weight=(None if np_cfg.get("min_pair_weight") is None else float(np_cfg["min_pair_weight"])),
+                        grid_quality=int(np_cfg.get("grid_quality") or 2),
+                        workers=int(np_cfg.get("workers") or 4),
+                        include_mo_roots=bool(np_cfg.get("include_mo_roots", True)),
+                        include_mo_overlap=bool(np_cfg.get("include_mo_overlap", False)),
+                        keep_cubes=keep_cubes,
+                    )
+                    if np_cfg.get("pristine_mo_dir") and "frozen_cluster" in np_cfg["reference_dirs"] and "mo_overlap" not in parentage:
+                        import shutil
+                        extra_cand_orbs = sorted({{
+                            m["orb"]
+                            for link in parentage["references"].get("frozen_cluster", [])
+                            for m in (link.get("top_hole_mos") or []) + (link.get("top_particle_mos") or [])
+                        }})
+                        mo_map = map_mo_overlaps(
+                            np_cfg["pristine_mo_dir"],
+                            np_cfg["reference_dirs"]["frozen_cluster"],
+                            Path("density_analysis") / "mo_overlap_cubes",
+                            extra_cand_orbs=extra_cand_orbs,
+                            grid_quality=int(np_cfg.get("grid_quality") or 2),
+                            workers=int(np_cfg.get("workers") or 4),
+                        )
+                        for link in parentage["references"].get("frozen_cluster", []):
+                            if link.get("top_hole_mos"):
+                                link["pristine_chained_hole_mos"] = chain_nto_mo_to_pristine(link["top_hole_mos"], mo_map)
+                            if link.get("top_particle_mos"):
+                                link["pristine_chained_particle_mos"] = chain_nto_mo_to_pristine(link["top_particle_mos"], mo_map)
+                        parentage["mo_overlap"] = {{k: v for k, v in mo_map.items() if keep_cubes or k not in ("ref_cube_paths", "cand_cube_paths")}}
+                        if not keep_cubes:
+                            shutil.rmtree(Path("density_analysis") / "mo_overlap_cubes", ignore_errors=True)
+                        Path("density_analysis/nto_parentage.json").write_text(json.dumps(parentage, indent=2, sort_keys=True), encoding="utf-8")
+                    if parentage.get("mo_overlap"):
+                        for link in parentage["references"].get("frozen_cluster", []):
+                            plot_mo_overlap_correlation(
+                                parentage["mo_overlap"],
+                                Path("density_analysis") / f"mo_overlap_state_{{int(link['complex_state']):03d}}.png",
+                                title=f"State {{link['complex_state']}} ({{link['complex_nm']:.1f}} nm) Pristine vs Frozen MOs",
+                                top_hole_mos=link.get("top_hole_mos"),
+                                top_particle_mos=link.get("top_particle_mos"),
+                                hole_retention=link.get("mo_hole_retention"),
+                                electron_retention=link.get("mo_particle_retention"),
+                                f_metal_electron=link.get("f_metal_particle"),
+                                ct_pct=link.get("ct_1to2_pct"),
+                            )
+                summary = {{
+                    "status": "completed",
+                    "run_type": "nto_parentage",
+                    "tags": ["nto_parentage"],
+                    "source_run_id": {cfg.get('source_run_id')!r},
+                    "source_run_uid": {str(cfg.get('source_run_uid') or '')!r},
+                    "source_working_directory": str(source_root),
+                    "charge_transfer": {{
+                        "analysis_scope": "nto_parentage",
+                        "nto_parentage": parentage,
+                    }},
+                    "artifacts": sorted(str(path.relative_to(Path.cwd())) for path in Path.cwd().rglob("*") if path.is_file()),
+                }}
+                Path("reaction_hub_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+                raise SystemExit(0)
             if density_analysis_only and density_analysis_config.get("ts_vibrations_gradient"):
                 from ts_vibrations_gradient_runtime import run_ts_vibrations_gradient
                 ts_cfg = dict(density_analysis_config.get("ts_vibrations_gradient") or {{}})
@@ -587,6 +884,98 @@ def _build_wrapper_script(
                     "source_run_uid": {str(cfg.get('source_run_uid') or '')!r},
                     "source_working_directory": str(source_directory),
                     "charge_transfer": {{"analysis_scope": "ground_state_orbitals", "density_analysis": orbital_exports}},
+                    "artifacts": sorted(str(path.relative_to(Path.cwd())) for path in Path.cwd().rglob("*") if path.is_file()),
+                }}
+                Path("reaction_hub_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+                raise SystemExit(0)
+            if density_analysis_only and density_analysis_config.get("nto_parentage"):
+                from cats.multiwfn.nto_overlap import chain_nto_mo_to_pristine, compute_nto_parentage, map_cluster_roots_to_complex, map_mo_overlaps
+                from cats.multiwfn.nto_overlap_viz import plot_mo_overlap_correlation
+                np_cfg = dict(density_analysis_config.get("nto_parentage") or {{}})
+                keep_cubes = bool(np_cfg.get("keep_cubes", False))
+                if str(np_cfg.get("direction") or "complex_to_cluster") == "cluster_to_complex":
+                    cdir_ref = np_cfg.get("pristine_mo_dir") or np_cfg["reference_dirs"].get("pristine_cluster") or np_cfg["reference_dirs"]["frozen_cluster"]
+                    parentage = map_cluster_roots_to_complex(
+                        cdir_ref,
+                        np_cfg["complex_dir"],
+                        output_dir=Path("density_analysis"),
+                        cluster_states=np_cfg.get("complex_states"),
+                        cluster_wavelength_window_nm=tuple(np_cfg.get("wavelength_window_nm") or (330.0, 400.0)),
+                        min_cluster_f=float(np_cfg.get("min_cluster_f") or 0.20),
+                        min_complex_ct_pct=float(np_cfg.get("min_complex_ct_pct") or 5.0),
+                        max_pairs=int(np_cfg.get("max_pairs") or 3),
+                        target_coverage=float(np_cfg.get("target_coverage") or 0.80),
+                        min_pair_weight=(None if np_cfg.get("min_pair_weight") is None else float(np_cfg["min_pair_weight"])),
+                        grid_quality=int(np_cfg.get("grid_quality") or 2),
+                        workers=int(np_cfg.get("workers") or 4),
+                        keep_cubes=keep_cubes,
+                    )
+                else:
+                    parentage = compute_nto_parentage(
+                        np_cfg["complex_dir"],
+                        np_cfg["reference_dirs"],
+                        output_dir=Path("density_analysis"),
+                        complex_states=np_cfg.get("complex_states"),
+                        reference_states=np_cfg.get("reference_states"),
+                        wavelength_window_nm=tuple(np_cfg.get("wavelength_window_nm") or (460.0, 570.0)),
+                        energy_buffer_ev=float(np_cfg.get("energy_buffer_ev") or 0.25),
+                        max_pairs=int(np_cfg.get("max_pairs") or 3),
+                        target_coverage=float(np_cfg.get("target_coverage") or 0.80),
+                        min_pair_weight=(None if np_cfg.get("min_pair_weight") is None else float(np_cfg["min_pair_weight"])),
+                        grid_quality=int(np_cfg.get("grid_quality") or 2),
+                        workers=int(np_cfg.get("workers") or 4),
+                        include_mo_roots=bool(np_cfg.get("include_mo_roots", True)),
+                        include_mo_overlap=bool(np_cfg.get("include_mo_overlap", False)),
+                        keep_cubes=keep_cubes,
+                    )
+                    if np_cfg.get("pristine_mo_dir") and "frozen_cluster" in np_cfg["reference_dirs"] and "mo_overlap" not in parentage:
+                        import shutil
+                        extra_cand_orbs = sorted({{
+                            m["orb"]
+                            for link in parentage["references"].get("frozen_cluster", [])
+                            for m in (link.get("top_hole_mos") or []) + (link.get("top_particle_mos") or [])
+                        }})
+                        mo_map = map_mo_overlaps(
+                            np_cfg["pristine_mo_dir"],
+                            np_cfg["reference_dirs"]["frozen_cluster"],
+                            Path("density_analysis") / "mo_overlap_cubes",
+                            extra_cand_orbs=extra_cand_orbs,
+                            grid_quality=int(np_cfg.get("grid_quality") or 2),
+                            workers=int(np_cfg.get("workers") or 4),
+                        )
+                        for link in parentage["references"].get("frozen_cluster", []):
+                            if link.get("top_hole_mos"):
+                                link["pristine_chained_hole_mos"] = chain_nto_mo_to_pristine(link["top_hole_mos"], mo_map)
+                            if link.get("top_particle_mos"):
+                                link["pristine_chained_particle_mos"] = chain_nto_mo_to_pristine(link["top_particle_mos"], mo_map)
+                        parentage["mo_overlap"] = {{k: v for k, v in mo_map.items() if keep_cubes or k not in ("ref_cube_paths", "cand_cube_paths")}}
+                        if not keep_cubes:
+                            shutil.rmtree(Path("density_analysis") / "mo_overlap_cubes", ignore_errors=True)
+                        Path("density_analysis/nto_parentage.json").write_text(json.dumps(parentage, indent=2, sort_keys=True), encoding="utf-8")
+                    if parentage.get("mo_overlap"):
+                        for link in parentage["references"].get("frozen_cluster", []):
+                            plot_mo_overlap_correlation(
+                                parentage["mo_overlap"],
+                                Path("density_analysis") / f"mo_overlap_state_{{int(link['complex_state']):03d}}.png",
+                                title=f"State {{link['complex_state']}} ({{link['complex_nm']:.1f}} nm) Pristine vs Frozen MOs",
+                                top_hole_mos=link.get("top_hole_mos"),
+                                top_particle_mos=link.get("top_particle_mos"),
+                                hole_retention=link.get("mo_hole_retention"),
+                                electron_retention=link.get("mo_particle_retention"),
+                                f_metal_electron=link.get("f_metal_particle"),
+                                ct_pct=link.get("ct_1to2_pct"),
+                            )
+                summary = {{
+                    "status": "completed",
+                    "run_type": "nto_parentage",
+                    "tags": ["nto_parentage"],
+                    "source_run_id": {cfg.get('source_run_id')!r},
+                    "source_run_uid": {str(cfg.get('source_run_uid') or '')!r},
+                    "source_working_directory": str(source_root),
+                    "charge_transfer": {{
+                        "analysis_scope": "nto_parentage",
+                        "nto_parentage": parentage,
+                    }},
                     "artifacts": sorted(str(path.relative_to(Path.cwd())) for path in Path.cwd().rglob("*") if path.is_file()),
                 }}
                 Path("reaction_hub_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
@@ -982,6 +1371,7 @@ def _build_wrapper_script(
                 use_tddft_optimisation={bool(use_tddft_optimisation)},
                 ensure_initial_dft_converged={bool(use_tddft_optimisation)},
                 al_steps_per_iter={int(al_steps_per_iter)},
+                optimize_to_convergence={bool((single_constraints_config or {}).get("optimize_to_convergence", True))},
                 max_al_steps_per_iter={max_al_steps_expr},
                 fmax={float(fmax)},
                 active_learning_optimizer={active_learning_optimizer!r},
@@ -1067,6 +1457,7 @@ def _build_wrapper_script(
                 bond_scan=bond_scan,
                 use_tddft_optimisation={bool(use_tddft_optimisation)},
                 al_steps_per_iter={int(al_steps_per_iter)},
+                optimize_to_convergence={bool((single_constraints_config or {}).get("optimize_to_convergence", True))},
                 max_al_steps_per_iter={max_al_steps_expr},
                 fmax={float(fmax)},
                 active_learning_optimizer={active_learning_optimizer!r},
@@ -1284,6 +1675,12 @@ def _build_wrapper_script(
     if run_mode == "alloy_growth":
         cfg = dict(alloy_config or {})
         optimize_seed_only = bool(cfg.pop("optimize_seed_only", False))
+        if optimize_seed_only:
+            allowed_opt = {
+                "output_root", "mace_model_path", "mace_device", "mace_fmax",
+                "mace_max_steps", "mace_default_dtype", "mace_dispersion", "mace_enable_cueq", "verbose",
+            }
+            cfg = {k: v for k, v in cfg.items() if k in allowed_opt}
         callable_name = (
             "optimize_alloy_nanocluster"
             if optimize_seed_only
@@ -1581,6 +1978,9 @@ def _build_wrapper_script(
             """
         )
 
+    if run_mode in {"mace_finetune", "mace_scan_dimer"}:
+        return ""
+
     raise ValueError(
         "Unsupported run_mode. Choose 'single_optimisation', 'tddft_bond_scan', "
         "'active_learning_neb', 'coadsorbate_placement', or 'alloy_growth'."
@@ -1685,6 +2085,8 @@ def _build_submission_script(
     include_cpus_per_task: bool | None = None,
     gpu_directive: str = "gpus",
     exclusive: bool = False,
+    hint: str = "",
+    distribution: str = "",
     use_srun: bool = False,
     srun_ntasks: int = 1,
     srun_gpus_per_task: int = 0,
@@ -1777,6 +2179,10 @@ def _build_submission_script(
         lines.append(f"#SBATCH --mem={memory_text}")
     if bool(exclusive):
         lines.append("#SBATCH --exclusive")
+    if str(hint or "").strip():
+        lines.append(f"#SBATCH --hint={str(hint).strip()}")
+    if str(distribution or "").strip():
+        lines.append(f"#SBATCH --distribution={str(distribution).strip()}")
     if str(cpu_freq or "").strip():
         lines.append(f"#SBATCH --cpu-freq={str(cpu_freq).strip()}")
     lines.append(f"#SBATCH --time={walltime_text}")
@@ -1813,18 +2219,20 @@ def _build_submission_script(
         lines.append("ulimit -s unlimited 2>/dev/null || true")
     if bool(include_cpu_freq_req):
         lines.append("export SLURM_CPU_FREQ_REQ=2250000")
-    for key, value in (extra_env_exports or {}).items():
-        key_text = str(key or "").strip()
-        if key_text:
-            lines.append(f"export {key_text}={_q(str(value))}")
-    lines.append("")
-
     for module_name in module_loads:
         module_name = str(module_name or "").strip()
         if module_name:
             if normalized_run_mode == "coadsorbate_placement" and _module_name_is_orca(module_name):
                 continue
             lines.append(f"module load {module_name}")
+
+    for key, value in (extra_env_exports or {}).items():
+        key_text = str(key or "").strip()
+        if key_text:
+            lines.append(f"export {key_text}={_q(str(value))}")
+    if (extra_env_exports or {}).get("ORCADIR"):
+        lines.append('export PATH="${ORCADIR}${PATH:+:$PATH}"')
+    lines.append("")
 
     activate_path = str(venv_activate_path or "").strip()
     if activate_path:
@@ -2298,6 +2706,8 @@ def submit_slurm_workflow_run(
     neb_config: dict[str, Any] | None = None,
     coadsorbate_config: dict[str, Any] | None = None,
     alloy_config: dict[str, Any] | None = None,
+    mace_finetune_config: dict[str, Any] | None = None,
+    mace_scan_dimer_config: dict[str, Any] | None = None,
     slurm_preset: str = "custom",
     submitted_by: str = "",
     cpu_freq: str = "",
@@ -2305,6 +2715,7 @@ def submit_slurm_workflow_run(
     structure_metadata: dict[str, Any] | None = None,
     ssh_client_factory: Callable[[], Any] | None = None,
     workflow_tasks_per_node: int | None = None,
+    wait_for_queue_capacity: bool | None = None,
 ) -> SubmissionResult:
     system_charge = int(system_charge)
     dependency_job_id = str(dependency_job_id or "").strip()
@@ -2316,18 +2727,42 @@ def submit_slurm_workflow_run(
         raise ValueError("Selected workflow has empty code_path.")
     if not structure_xyz.strip():
         raise ValueError("structure_xyz is empty.")
-    if run_mode not in {"single_optimisation", "tddft_bond_scan", "charge_transfer", "active_learning_neb", "coadsorbate_placement", "alloy_growth"}:
+    if run_mode not in {"single_optimisation", "tddft_bond_scan", "charge_transfer", "active_learning_neb", "coadsorbate_placement", "alloy_growth", "mace_finetune", "mace_scan_dimer"}:
         raise ValueError("Unsupported run_mode.")
     if hpc_system.name.strip().casefold() == "trh408":
         if not str(venv_activate_path or "").strip():
             venv_activate_path = getattr(settings, "REACTION_HUB_SUBMIT_TRH408_VENV_ACTIVATE_PATH", "/home/hpc_user/gpu_venv/mace_gpu/bin/activate")
         if not any(str(entry or "").strip() for entry in pythonpath_entries):
             pythonpath_entries = list(getattr(settings, "REACTION_HUB_SUBMIT_TRH408_PYTHONPATH", ["/home/hpc_user/ORCA/cplas", "/home/hpc_user/ORCA/ase", "/home/hpc_user/ORCA/carmm"]))
+    elif hpc_system.name.strip().casefold() == "cirrus":
+        if not str(venv_activate_path or "").strip() or str(venv_activate_path).strip().startswith(("/work/", "/scratch/", "/home/hpc_user/")):
+            venv_activate_path = getattr(
+                settings,
+                "REACTION_HUB_SUBMIT_CIRRUS_VENV_ACTIVATE_PATH",
+                "/epccfs/PROJECT/GROUP/user/software/cats_venv/bin/activate",
+            )
+        if not any(str(entry or "").strip() for entry in pythonpath_entries) or any(
+            str(entry or "").strip().startswith(("/work/", "/scratch/", "/home/hpc_user/"))
+            for entry in pythonpath_entries
+        ):
+            pythonpath_entries = list(
+                getattr(
+                    settings,
+                    "REACTION_HUB_SUBMIT_CIRRUS_PYTHONPATH",
+                    [
+                        "/epccfs/PROJECT/GROUP/user/software/github/cplas",
+                        "/epccfs/PROJECT/GROUP/user/software/CatLearn",
+                        "/epccfs/PROJECT/GROUP/user/software/github/carmm",
+                    ],
+                )
+            )
     normalized_qm_backend = str(qm_backend or "orca").strip().lower() or "orca"
     if normalized_qm_backend not in {"orca", "nwchem"}:
         raise ValueError("Unsupported QM backend for Slurm submission. Choose ORCA or NWChem.")
     if normalized_qm_backend == "nwchem" and run_mode != "single_optimisation":
         raise ValueError("NWChem Slurm submission is currently limited to single optimisation test jobs.")
+    if hpc_system.name.strip().casefold() == "cirrus" and normalized_qm_backend == "orca" and int(nodes) > 1:
+        raise ValueError("ORCA on CIRRUS is limited to 1 node (multi-node ORCA is not supported on Cirrus).")
     structure_artifact_rel_path = _structure_artifact_rel_path_for_mode(run_mode)
 
     workflow_module = _module_path_from_code_path(workflow.code_path)
@@ -2356,27 +2791,41 @@ def submit_slurm_workflow_run(
         active_learning_optimizer = _normalize_active_learning_optimizer_for_workflow(active_learning_optimizer)
     qm_backend_settings = _settings_profile_backend_settings(settings_profile, normalized_qm_backend)
     hpc_key = str(getattr(hpc_system, "name", "") or "").strip().lower()
+    if hpc_key == "cirrus" and int(tasks_per_node or 0) == 128:
+        tasks_per_node = 72
+    cpus_per_node = max(
+        1,
+        int(tasks_per_node or (192 if hpc_key == "falcon" and run_mode == "charge_transfer" else 1))
+        * int(cpus_per_task or 1),
+    )
+    resolved_partition_hint = str(partition or "").strip() or (
+        "htc_genoa" if hpc_key == "falcon" and run_mode == "charge_transfer" else ""
+    )
     submission_slurm_memory = ""
     submission_nwchem_mpi_ranks: int | None = None
     if slurm_memory:
         submission_slurm_memory = str(slurm_memory).strip()
     elif hpc_key == "falcon":
-        submission_slurm_memory = str(
-            getattr(settings, "REACTION_HUB_SUBMIT_FALCON_MEMORY", _FALCON_DEFAULT_SLURM_MEMORY)
-            or _FALCON_DEFAULT_SLURM_MEMORY
+        configured_falcon_memory = str(
+            getattr(settings, "REACTION_HUB_SUBMIT_FALCON_MEMORY", "") or ""
         ).strip()
+        if configured_falcon_memory and configured_falcon_memory.lower() != "auto":
+            submission_slurm_memory = configured_falcon_memory
+        else:
+            submission_slurm_memory = _falcon_slurm_memory(cpus_per_node, resolved_partition_hint)
     falcon_workflow_tasks: int | None = None
     if workflow_tasks_per_node is not None:
         falcon_workflow_tasks = int(workflow_tasks_per_node)
     elif hpc_key == "falcon":
         atom_count = _atom_count_from_xyz_text(structure_xyz)
-        cpus_per_node = int(tasks_per_node) * int(cpus_per_task)
         if atom_count is not None and atom_count <= 30:
             falcon_workflow_tasks = min(cpus_per_node, 48)
         elif cpus_per_node >= 192:
             falcon_workflow_tasks = 96
         else:
             falcon_workflow_tasks = int(tasks_per_node)
+    elif hpc_key == "cirrus":
+        falcon_workflow_tasks = int(tasks_per_node)
     if normalized_qm_backend == "nwchem" and hpc_key == "falcon":
         memory_mb = _slurm_memory_mb(submission_slurm_memory) or _slurm_memory_mb(_FALCON_DEFAULT_SLURM_MEMORY)
         requested_ranks = int(os.environ.get("NWCHEM_MPI_RANKS") or 0)
@@ -2392,18 +2841,29 @@ def submit_slurm_workflow_run(
         )
         if mem_target and orca_cpus > 0:
             qm_backend_settings["memory_per_cpu_mb"] = max(1000, int(round(mem_target * 0.70) // orca_cpus))
+    elif normalized_qm_backend == "orca" and hpc_key == "cirrus":
+        is_exclusive_cirrus = int(nodes) > 1 or int(tasks_per_node) > 1
+        mem_target = (768 * 1024) if is_exclusive_cirrus else int(round(int(tasks_per_node) * (768 * 1024 / 288)))
+        orca_cpus = falcon_workflow_tasks if falcon_workflow_tasks is not None else int(tasks_per_node)
+        if mem_target and orca_cpus > 0:
+            qm_backend_settings["memory_per_cpu_mb"] = max(1000, int(round(mem_target * 0.70) // orca_cpus))
     effective_target_wavelength_nm = (
         float(target_wavelength_nm) if target_wavelength_nm is not None else 520.0
     )
+    single_cfg = dict(single_constraints_config or {})
     al_steps_per_iter = _positive_int(
-        getattr(settings, "REACTION_HUB_SUBMIT_AL_STEPS_PER_ITER", 200),
+        single_cfg.get("al_steps_per_iter")
+        if single_cfg.get("al_steps_per_iter") is not None
+        else getattr(settings, "REACTION_HUB_SUBMIT_AL_STEPS_PER_ITER", 200),
         default=200,
     )
     if run_mode == "single_optimisation":
         # Keep single optimisations uncapped by default even when scan workflows
         # retain a finite global cap.
         max_al_steps_per_iter = _optional_positive_int(
-            getattr(
+            single_cfg.get("max_al_steps_per_iter")
+            if single_cfg.get("max_al_steps_per_iter") is not None
+            else getattr(
                 settings,
                 "REACTION_HUB_SUBMIT_MAX_AL_STEPS_PER_ITER_SINGLE_OPTIMISATION",
                 None,
@@ -2428,6 +2888,13 @@ def submit_slurm_workflow_run(
             _append_module_once(effective_module_loads, "intel")
     if hpc_key == "trh408":
         effective_module_loads = []
+    elif hpc_key == "cirrus" and (
+        not effective_module_loads
+        or effective_module_loads == ["epcc-setup-env", "cray-python", "orca/6.0.0"]
+    ):
+        effective_module_loads = list(
+            getattr(settings, "REACTION_HUB_SUBMIT_CIRRUS_MODULES", ["orca/6.1.1"])
+        )
     extra_remote_files: dict[str, str] = {}
     if ((charge_transfer_config or {}).get("density_analysis") or {}).get("mep_state_tracking"):
         module_root = Path(settings.BASE_DIR).parent / "cats/multiwfn"
@@ -2451,6 +2918,8 @@ def submit_slurm_workflow_run(
     submission_include_cpus_per_task: bool | None = None
     submission_gpu_directive = "gpus"
     submission_exclusive = False
+    submission_hint = ""
+    submission_distribution = ""
     submission_job_name = "workflow"
     submission_include_cpu_freq_req = True
     submission_use_srun = False
@@ -2460,6 +2929,35 @@ def submit_slurm_workflow_run(
     submission_extra_env_exports: dict[str, str] = {}
     if hpc_key == "falcon":
         submission_include_cpu_freq_req = False
+    elif hpc_key == "cirrus":
+        submission_include_cpu_freq_req = False
+        if int(nodes) > 1 or int(tasks_per_node) > 1:
+            submission_exclusive = True
+        submission_extra_env_exports.setdefault("OMP_NUM_THREADS", "1")
+        submission_extra_env_exports.setdefault("SLURM_CPU_FREQ_REQ", "3700000")
+        cirrus_orca_dir = str(
+            getattr(
+                settings,
+                "REACTION_HUB_SUBMIT_CIRRUS_ORCA_DIR",
+                "/work/y07/shared/cirrus-ex/cirrus-ex-software/apps/core/orca/6.1.1",
+            )
+            or ""
+        ).strip()
+        cirrus_multiwfn_bin = str(
+            getattr(
+                settings,
+                "REACTION_HUB_SUBMIT_CIRRUS_MULTIWFN_BIN",
+                "/epccfs/PROJECT/GROUP/user/software/Multiwfn_3.8/Multiwfn_noGUI",
+            )
+            or ""
+        ).strip()
+        if cirrus_orca_dir:
+            submission_extra_env_exports["ORCADIR"] = cirrus_orca_dir
+        if normalized_qm_backend == "orca" and qm_backend_settings.get("memory_per_cpu_mb"):
+            submission_extra_env_exports["WORKFLOW_MEM_PER_CPU"] = str(qm_backend_settings["memory_per_cpu_mb"])
+        if cirrus_multiwfn_bin:
+            submission_extra_env_exports["MULTIWFN_DIR"] = cirrus_multiwfn_bin
+            submission_extra_env_exports["Multiwfnpath"] = str(PurePosixPath(cirrus_multiwfn_bin).parent)
     if normalized_qm_backend == "nwchem" and hpc_key == "falcon":
         submission_include_ntasks = True
         submission_extra_env_exports["I_MPI_FABRICS"] = "ofi"
@@ -2483,7 +2981,7 @@ def submit_slurm_workflow_run(
                 raise ValueError("Charge-transfer analysis requires the source run working directory.")
             if re.match(r"^[A-Za-z]:/", source_working_directory):
                 remapped = canonical_run_path(source_working_directory)
-                if remapped.startswith(("/mnt/", "/work/", "/scratch/")):
+                if remapped.startswith(("/mnt/", "/work/", "/scratch/", "/epccfs/")):
                     source_working_directory = remapped
                 else:
                     raise ValueError(
@@ -2583,16 +3081,33 @@ def submit_slurm_workflow_run(
         submission_srun_ntasks = 1
         submission_srun_gpus_per_task = 1
 
-        # TRH408 uses `--gres` plus explicit CPU/GPU allocation and direct Python launch.
+        # TRH408 uses `--gres` plus explicit CPU/GPU allocation and direct Python launch (no srun --gpus-per-task conflict).
         if hpc_key == "trh408":
+            if alloy_config is not None:
+                alloy_config["mace_enable_cueq"] = True
+                alloy_config.setdefault("mace_default_dtype", "float32")
             submission_include_cpu_layout_directives = False
             submission_include_tasks_per_node = False
             submission_include_cpus_per_task = True
             submission_gpu_directive = "gres"
             submission_exclusive = True
             submission_use_srun = False
-            submission_srun_ntasks = 1
             submission_srun_gpus_per_task = 0
+
+    if run_mode in {"mace_finetune", "mace_scan_dimer"}:
+        submission_gpus = 1
+        submission_include_cpu_layout_directives = False
+        submission_include_tasks_per_node = False
+        submission_include_cpus_per_task = True
+        submission_gpu_directive = "gres"
+        submission_exclusive = True
+        submission_use_srun = False
+        submission_run_in_place = True
+        submission_extra_env_exports.update({
+            "SLURM_NTASKS_PER_NODE": "1",
+            "TORCH_DISTRIBUTED_DEBUG": "DETAIL",
+            "PYTORCH_ALLOC_CONF": "expandable_segments:True",
+        })
 
     if run_mode == "alloy_growth":
         normalized_alloy_config = dict(alloy_config or {})
@@ -2603,11 +3118,29 @@ def submit_slurm_workflow_run(
             raise ValueError("Alloy growth requires positive n_additions.")
         submission_gpus = 1
         if hpc_key == "trh408":
+            if alloy_config is not None:
+                alloy_config["mace_enable_cueq"] = True
+                alloy_config.setdefault("mace_default_dtype", "float32")
             submission_include_cpu_layout_directives = False
             submission_include_tasks_per_node = False
             submission_include_cpus_per_task = True
             submission_gpu_directive = "gres"
             submission_exclusive = True
+
+    if run_mode in {"mace_finetune", "mace_scan_dimer"}:
+        submission_gpus = 1
+        submission_include_cpu_layout_directives = False
+        submission_include_tasks_per_node = False
+        submission_include_cpus_per_task = True
+        submission_gpu_directive = "gres"
+        submission_exclusive = True
+        submission_use_srun = False
+        submission_run_in_place = True
+        submission_extra_env_exports.update({
+            "SLURM_NTASKS_PER_NODE": "1",
+            "TORCH_DISTRIBUTED_DEBUG": "DETAIL",
+            "PYTORCH_ALLOC_CONF": "expandable_segments:True",
+        })
 
     if run_mode == "active_learning_neb":
         cfg = dict(neb_config or {})
@@ -2819,6 +3352,10 @@ def submit_slurm_workflow_run(
             normalized_single_constraints_config["tddft_scan_nroots"] = _positive_int(
                 cfg.get("tddft_scan_nroots"), default=12
             )
+            if "optimize_to_convergence" in cfg:
+                normalized_single_constraints_config["optimize_to_convergence"] = bool(
+                    cfg["optimize_to_convergence"]
+                )
             initial_iroot = cfg.get("initial_iroot")
             if initial_iroot is not None:
                 initial_iroot = int(initial_iroot)
@@ -2830,8 +3367,8 @@ def submit_slurm_workflow_run(
         if initial_wavefunction_artifact_id is not None:
             if type(initial_wavefunction_artifact_id) is not int or initial_wavefunction_artifact_id <= 0:
                 raise ValueError("initial_wavefunction_artifact_id must be a positive integer")
-            if not normalized_single_constraints_config["snapshot_single_point"] or qm_backend != "orca":
-                raise ValueError("Initial wavefunction requires an ORCA single-point snapshot")
+            if (not normalized_single_constraints_config["snapshot_single_point"] and not use_tddft_optimisation) or qm_backend != "orca":
+                raise ValueError("Initial wavefunction requires an ORCA single-point snapshot or TDDFT optimisation")
             seed = Artifact.objects.select_related("job").get(pk=initial_wavefunction_artifact_id)
             relative = PurePosixPath(seed.path)
             if relative.is_absolute() or ".." in relative.parts or relative.name != "orca.gbw":
@@ -2905,10 +3442,30 @@ def submit_slurm_workflow_run(
             or remote_runs_root_text.startswith("/work/PROJECT/GROUP/")
         ):
             remote_runs_root_text = trh408_remote_runs_root
+    elif hpc_key == "cirrus":
+        if (
+            (not remote_runs_root_text)
+            or (remote_runs_root_text == default_remote_runs_root)
+            or remote_runs_root_text.startswith(("/work/PROJECT/GROUP/", "/shared/", "/scratch/", "/home/"))
+        ):
+            remote_runs_root_text = str(
+                getattr(
+                    settings,
+                    "REACTION_HUB_SUBMIT_CIRRUS_REMOTE_RUNS_ROOT",
+                    "/epccfs/PROJECT/GROUP/user/reaction_hub_runs",
+                )
+                or "/epccfs/PROJECT/GROUP/user/reaction_hub_runs"
+            ).strip()
     if not remote_runs_root_text:
         raise ValueError("remote_runs_root is required for Slurm submission.")
     expanded_root = remote_runs_root_text.replace("{username}", hpc_system.username).replace("$USER", hpc_system.username)
     effective_account = str(account or "").strip()
+    falcon_default_account = str(getattr(settings, "REACTION_HUB_SUBMIT_FALCON_DEFAULT_ACCOUNT", "") or "").strip()
+    if hpc_key == "cirrus" and (not effective_account or (falcon_default_account and effective_account == falcon_default_account)):
+        effective_account = str(
+            getattr(settings, "REACTION_HUB_SUBMIT_CIRRUS_DEFAULT_ACCOUNT", "SLURM_ACCOUNT")
+            or "SLURM_ACCOUNT"
+        ).strip()
     effective_qos = str(qos or "").strip()
     effective_partition = str(partition or "").strip()
     reservations = getattr(settings, "REACTION_HUB_ACTIVE_RESERVATIONS", []) or []
@@ -2963,8 +3520,10 @@ def submit_slurm_workflow_run(
                 effective_qos = "reservation" if (effective_qos.casefold() == "reservation" or bool(effective_reservation)) else "short"
             elif effective_qos.casefold() == "short" and (
                 (normalized_charge_transfer_config or {}).get("density_analysis", {}).get("mep_state_tracking")
+                or (normalized_charge_transfer_config or {}).get("density_analysis", {}).get("nto_parentage")
             ):
                 effective_partition = "standard"
+                effective_qos = "short"
                 tasks_per_node = int(requested_tasks_per_node or 128)
             elif effective_qos.casefold() == "taskfarm":
                 effective_partition = "standard"
@@ -2995,9 +3554,22 @@ def submit_slurm_workflow_run(
                 )
             )
     effective_scratch_base = str(scratch_base or "").strip()
+    if hpc_key == "cirrus" and (
+        not effective_scratch_base
+        or effective_scratch_base == str(getattr(settings, "REACTION_HUB_SUBMIT_SCRATCH_BASE", "") or "").strip()
+        or effective_scratch_base.startswith(("/mnt/lustre/", "/scratch/"))
+    ):
+        effective_scratch_base = str(
+            getattr(
+                settings,
+                "REACTION_HUB_SUBMIT_CIRRUS_SCRATCH_BASE",
+                "/epccfs/PROJECT/GROUP/$USER/scratch",
+            )
+            or "/epccfs/PROJECT/GROUP/$USER/scratch"
+        ).strip()
     if not effective_scratch_base:
         effective_scratch_base = "/tmp"
-    if (not submission_run_in_place) and (not str(scratch_base or "").strip()):
+    if (not submission_run_in_place) and (not effective_scratch_base):
         raise ValueError("scratch_base is required unless run_in_place is enabled.")
     remote_run_dir = str(PurePosixPath(expanded_root) / run_name)
     normalized_remote_run_dir = normalize_run_path(remote_run_dir)
@@ -3032,6 +3604,73 @@ def submit_slurm_workflow_run(
         alloy_config=normalized_alloy_config,
         workflow_tasks_per_node=falcon_workflow_tasks,
     )
+    if run_mode == "mace_scan_dimer":
+        cfg = dict(mace_scan_dimer_config or {})
+        wrapper_script = (
+            "import subprocess, sys\n"
+            f"CFG = {repr(cfg)}\n"
+            "cmd = [\n"
+            "    sys.executable, '-m', 'cats.working_directory.mace_scan_dimer',\n"
+            "    '--input', str(CFG.get('input_filename', 'input_structure.extxyz')),\n"
+            "    '--model', str(CFG['model_path']),\n"
+            "    '--target', str(CFG.get('target_atom', 'O')),\n"
+            "    '--min-distance', str(CFG.get('min_distance', 1.0)),\n"
+            "    '--step', str(CFG.get('step_size', 0.10)),\n"
+            "    '--fine-step', str(CFG.get('fine_step_size', 0.05)),\n"
+            "    '--fmax', str(CFG.get('fmax', 0.03)),\n"
+            "    '--dimer-fmax', str(CFG.get('dimer_fmax', 0.02)),\n"
+            "    '--max-steps', str(CFG.get('max_steps', 150)),\n"
+            "]\n"
+            "subprocess.run(cmd, check=True)\n"
+        )
+    if run_mode == "mace_finetune":
+        cfg = dict(mace_finetune_config or {})
+        wrapper_script = (
+            "import json, subprocess, sys\n"
+            "from datetime import datetime, timezone\n"
+            "from pathlib import Path\n\n"
+            f"CFG = {repr(cfg)}\n"
+            "workdir = Path.cwd()\n"
+            "dataset = str(CFG.get('dataset_filename', 'training_set.extxyz'))\n"
+            "seed = str(CFG.get('seed', 1337))\n"
+            "model_name = str(CFG.get('model_name', 'mace_finetuned'))\n"
+            "subprocess.run([sys.executable, '-m', 'cats.working_directory.split_xyz_dataset', dataset, '-o', 'split_dataset', '--seed', seed], check=True)\n"
+            "multiheads = bool(CFG.get('multiheads_finetuning', True))\n"
+            "train_cmd = [\n"
+            "    sys.executable, '-m', 'mace.cli.run_train',\n"
+            "    f'--name={model_name}',\n"
+            "    f\"--num_channels={CFG.get('num_channels', 128)}\",\n"
+            "    f\"--foundation_model={CFG.get('foundation_model', '/srv/research/mace_models/mace-omat-0-medium.model')}\",\n"
+            "    f'--multiheads_finetuning={multiheads}',\n"
+            "    '--train_file=split_dataset/train.xyz', '--valid_file=split_dataset/validation.xyz', '--test_file=split_dataset/test.xyz',\n"
+            "    f\"--E0s={CFG['e0s']}\",\n"
+            "    f\"--forces_weight={CFG.get('forces_weight', 100 if multiheads else 10)}\",\n"
+            "    f\"--energy_weight={CFG.get('energy_weight', 1 if multiheads else 10)}\", '--stress_weight=0.0',\n"
+            "    f\"--energy_key={CFG.get('energy_key', 'energy')}\", f\"--forces_key={CFG.get('forces_key', 'forces')}\",\n"
+            "    f\"--lr={CFG.get('lr', 0.0001 if multiheads else 0.001)}\", '--scaling=rms_forces_scaling',\n"
+            "    f\"--batch_size={CFG.get('batch_size', 16 if multiheads else 8)}\", f\"--valid_batch_size={CFG.get('valid_batch_size', 16 if multiheads else 8)}\",\n"
+            "    f\"--max_num_epochs={CFG.get('max_num_epochs', 300)}\", '--ema', f\"--ema_decay={CFG.get('ema_decay', 0.99 if multiheads else 0.999)}\",\n"
+            "    '--amsgrad', '--error_table=PerAtomMAE',\n"
+            "    '--device=cuda', '--default_dtype=float32', f'--seed={seed}', '--restart_latest', '--save_cpu', '--enable_cueq=True',\n"
+            "]\n"
+            "if multiheads:\n"
+            "    train_cmd.extend([\n"
+            "        f\"--foundation_head={CFG.get('foundation_head', 'omat_pbe')}\",\n"
+            "        '--pt_train_file=omat', '--filter_type_pt=exclusive',\n"
+            "        f\"--atomic_numbers={CFG.get('atomic_numbers', '[1, 6, 7, 8, 22, 29, 79]')}\",\n"
+            "        f\"--num_samples_pt={CFG.get('num_samples_pt', 2000)}\",\n"
+            "    ])\n"
+            "subprocess.run(train_cmd, check=True)\n"
+            "model_in = f'{model_name}.model'\n"
+            "model_out = f'{model_name}_single_default.model'\n"
+            "if multiheads:\n"
+            "    subprocess.run([sys.executable, '-m', 'mace.cli.select_head', '--list_heads', model_in], check=True)\n"
+            "    subprocess.run([sys.executable, '-m', 'mace.cli.select_head', '--head_name', 'Default', '--target_device', 'cpu', '--output_file', model_out, model_in], check=True)\n"
+            "else:\n"
+            "    import shutil\n"
+            "    shutil.copy2(model_in, model_out)\n"
+            "Path('reaction_hub_summary.json').write_text(json.dumps({'mode': 'mace_finetune', 'model_in': model_in, 'model_out': model_out, 'generated_at_utc': datetime.now(timezone.utc).isoformat()}, indent=2), encoding='utf-8')\n"
+        )
     reservation_end = None
     if reservation_entry and reservation_entry.get("end_utc"):
         reservation_end = datetime.fromisoformat(reservation_entry["end_utc"].replace("Z", "+00:00"))
@@ -3048,6 +3687,8 @@ def submit_slurm_workflow_run(
         include_cpus_per_task=submission_include_cpus_per_task,
         gpu_directive=submission_gpu_directive,
         exclusive=submission_exclusive,
+        hint=submission_hint,
+        distribution=submission_distribution,
         use_srun=submission_use_srun,
         srun_ntasks=submission_srun_ntasks,
         srun_gpus_per_task=submission_srun_gpus_per_task,
@@ -3090,6 +3731,18 @@ def submit_slurm_workflow_run(
                 submission_script=submission_script,
                 extra_remote_files=extra_remote_files,
             )
+        elif hasattr(client, "run") and hasattr(client, "bash_path"):
+            _stage_remote_run_files_via_stdin(
+                ssh_client=client,
+                remote_run_dir=remote_run_dir,
+                wrapper_filename=wrapper_filename,
+                submit_filename=submit_filename,
+                structure_text=structure_xyz,
+                structure_rel_path=structure_artifact_rel_path,
+                wrapper_script=wrapper_script,
+                submission_script=submission_script,
+                extra_remote_files=extra_remote_files,
+            )
         else:
             _exec_checked(
                 client,
@@ -3100,8 +3753,6 @@ def submit_slurm_workflow_run(
             _upload_text(client, f"{remote_run_dir}/{wrapper_filename}", wrapper_script)
             _upload_text(client, f"{remote_run_dir}/{submit_filename}", submission_script)
             _exec_checked(client, f"chmod 755 {_q(f'{remote_run_dir}/{submit_filename}')}")
-
-        if not _supports_batched_remote_stage(client):
             for rel_path, content in extra_remote_files.items():
                 normalized_rel = normalize_run_path(rel_path).lstrip("/")
                 if not normalized_rel:
@@ -3137,13 +3788,28 @@ def submit_slurm_workflow_run(
                     raise ValueError("NumFreq wavefunction source has no recorded HPC directory")
             else:
                 seed_paths = [PurePosixPath(job.remote_workdir) / relative]
-            target_directory = str(PurePosixPath(remote_run_dir) / ("s0_numfreq" if frequency_seed_id else "DFT/final_tddft_spectrum"))
+            target_subdir = "s0_numfreq" if frequency_seed_id else ("TDDFT/opt_iter_1" if use_tddft_optimisation else "DFT/final_tddft_spectrum")
+            target_directory = str(PurePosixPath(remote_run_dir) / target_subdir)
             target_path = str(PurePosixPath(target_directory) / "initial.gbw")
             copy_commands = " || ".join(
                 f"(test -s {_q(str(candidate))} && cp -p -- {_q(str(candidate))} {_q(target_path)})"
                 for candidate in seed_paths
             )
             _exec_checked(client, f"mkdir -p {_q(target_directory)} && ({copy_commands})")
+        else:
+            source_gbw_dir = str((normalized_single_constraints_config or {}).get("source_gbw_dir") or "").strip()
+            is_snapshot_sp = bool((normalized_single_constraints_config or {}).get("snapshot_single_point"))
+            if source_gbw_dir and (use_tddft_optimisation or is_snapshot_sp):
+                target_dir = str(
+                    PurePosixPath(remote_run_dir)
+                    / ("TDDFT/opt_iter_1" if use_tddft_optimisation else "DFT/final_tddft_spectrum")
+                )
+                target_path = str(PurePosixPath(target_dir) / "initial.gbw")
+                cand = str(PurePosixPath(source_gbw_dir) / "DFT/opt_iter_1/orca.gbw")
+                _exec_checked(
+                    client,
+                    f"if test -s {_q(cand)}; then mkdir -p {_q(target_dir)} && cp -p -- {_q(cand)} {_q(target_path)}; fi",
+                )
 
         source_archive_directory = str(
             (normalized_charge_transfer_config or {}).get("source_archive_directory") or ""
@@ -3199,18 +3865,25 @@ def submit_slurm_workflow_run(
             f"cd {_q(remote_run_dir)} && sbatch{dependency_arg}{time_arg} {_q(submit_filename)}",
         )
 
+    effective_wait_for_capacity = (
+        (not _NONBLOCKING_QUEUE_CAPACITY.get())
+        if wait_for_queue_capacity is None
+        else bool(wait_for_queue_capacity)
+    )
     submit_out = ""
     while not submit_out:
         should_wait = False
         client = None
         try:
-            queue_limit = _submission_queue_limit(effective_qos, effective_partition)
+            queue_limit = _submission_queue_limit(effective_qos, effective_partition, hpc_key=hpc_key)
             lock_context = transaction.atomic() if queue_limit or reservation_node_quota else nullcontext()
             with lock_context:
                 if queue_limit or reservation_node_quota:
                     HPCSystem.objects.select_for_update().get(pk=hpc_system.pk)
                 if reservation_end is not None and (reservation_end - timezone.now()).total_seconds() < 60:
                     raise ValueError("Reservation has less than one minute remaining.")
+                if ssh_client_factory is None:
+                    _pace_falcon_ssh_submission(hpc_key)
                 client = create_client()
                 if reservation_node_quota:
                     should_wait = not _reservation_has_capacity(
@@ -3226,12 +3899,18 @@ def submit_slurm_workflow_run(
                     ) >= queue_limit
                 if not should_wait:
                     submit_out = stage_and_submit(client)
+        except QueueCapacityUnavailable:
+            raise
         except Exception as exc:
             raise RuntimeError(f"{exc}\nSubmission SSH context: {_ssh_runtime_context(hpc_system)}") from exc
         finally:
             if client is not None:
                 client.close()
+            if ssh_client_factory is None and hpc_key == "falcon":
+                os.environ["_RH_LAST_FALCON_SSH_AT"] = str(time.monotonic())
         if should_wait:
+            if not effective_wait_for_capacity:
+                raise QueueCapacityUnavailable(effective_partition or effective_qos or hpc_key)
             time.sleep(
                 max(
                     1.0,

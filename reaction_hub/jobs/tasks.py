@@ -47,15 +47,21 @@ def sync_hpc_jobs_task(
     *,
     force_reingestion: bool = False,
     retry_failed_ingestion: bool = False,
+    job_ids: list[int] | None = None,
+    debug: bool = False,
 ) -> dict:
     logger.info(
-        "Celery task sync_hpc_jobs_task initiated (force_reingestion=%s, retry_failed_ingestion=%s)...",
+        "Celery task sync_hpc_jobs_task initiated (force_reingestion=%s, retry_failed_ingestion=%s, job_ids=%s, debug=%s)...",
         force_reingestion,
         retry_failed_ingestion,
+        job_ids,
+        debug,
     )
     summary = sync_hpc_jobs(
         force_reingestion=force_reingestion,
         retry_failed_ingestion=retry_failed_ingestion,
+        job_ids=job_ids,
+        debug=debug,
     )
     logger.info("Celery task sync_hpc_jobs_task completed with summary: %s", summary)
     return summary
@@ -79,7 +85,19 @@ def _message_payload(request) -> list[str]:
     return [str(message) for message in request._messages]
 
 
-def _queue_has_capacity(qos: str) -> bool:
+def _task_response_payload(request, response) -> dict:
+    """Build Celery task result dict, treating Django error messages as failure."""
+    from django.contrib.messages import ERROR
+
+    has_error = any(int(getattr(message, "level", 0)) >= ERROR for message in request._messages)
+    return {
+        "ok": int(response.status_code) < 400 and not has_error,
+        "status_code": int(response.status_code),
+        "messages": _message_payload(request),
+    }
+
+
+def _queue_has_capacity(qos: str, partition: str = "") -> bool:
     from .models import HPCSystem
     from .submission import (
         _active_qos_job_count,
@@ -96,7 +114,8 @@ def _queue_has_capacity(qos: str) -> bool:
             client,
             username=hpc.username,
             qos=qos,
-        ) < _submission_queue_limit(qos)
+            partition=partition,
+        ) < _submission_queue_limit(qos, partition, hpc_key=hpc.name)
     finally:
         client.close()
 
@@ -699,34 +718,48 @@ def _submit_mulliken_recovery_run(source_run_id: int) -> dict:
         "fragment_labels": fragment_labels,
     }
 
+    source_job = source.jobs.select_related("hpc_system").order_by("-id").first()
+    target_hpc = (
+        source_job.hpc_system
+        if source_job is not None and source_job.hpc_system is not None and source_job.hpc_system.is_active
+        else HPCSystem.objects.get(name="FALCON", is_active=True)
+    )
+    is_falcon = target_hpc.name.strip().upper() == "FALCON"
     result = submit_slurm_workflow_run(
         workflow=source.workflow,
-        hpc_system=HPCSystem.objects.get(name="FALCON", is_active=True),
+        hpc_system=target_hpc,
         settings_profile=source.settings_profile,
         run_name=f"mulliken_source_{source.pk}_{str(uuid.uuid4())[:8]}",
         structure_xyz=_final_structure_xyz(source),
         remote_runs_root=str(
-            submission.get("remote_runs_root") or settings.REACTION_HUB_SUBMIT_FALCON_REMOTE_RUNS_ROOT
+            submission.get("remote_runs_root")
+            or (settings.REACTION_HUB_SUBMIT_FALCON_REMOTE_RUNS_ROOT if is_falcon else settings.REACTION_HUB_SUBMIT_REMOTE_RUNS_ROOT)
         ),
-        scratch_base=str(submission.get("scratch_base") or settings.REACTION_HUB_SUBMIT_FALCON_SCRATCH_BASE),
-        account=str(submission.get("account") or settings.REACTION_HUB_SUBMIT_FALCON_DEFAULT_ACCOUNT),
-        partition="htc_genoa",
-        qos="",
+        scratch_base=str(
+            submission.get("scratch_base")
+            or (settings.REACTION_HUB_SUBMIT_FALCON_SCRATCH_BASE if is_falcon else settings.REACTION_HUB_SUBMIT_SCRATCH_BASE)
+        ),
+        account=str(
+            submission.get("account")
+            or (settings.REACTION_HUB_SUBMIT_FALCON_DEFAULT_ACCOUNT if is_falcon else settings.REACTION_HUB_SUBMIT_DEFAULT_ACCOUNT)
+        ),
+        partition="htc_genoa" if is_falcon else "standard",
+        qos="" if is_falcon else "short",
         reservation=str(task_marker.get("reservation") or "").strip(),
         walltime="00:20:00",
         nodes=1,
-        tasks_per_node=48,
+        tasks_per_node=48 if is_falcon else 1,
         cpus_per_task=1,
-        module_loads=list(settings.REACTION_HUB_SUBMIT_FALCON_MODULES),
-        venv_activate_path=settings.REACTION_HUB_SUBMIT_FALCON_VENV_ACTIVATE_PATH,
-        pythonpath_entries=list(settings.REACTION_HUB_SUBMIT_FALCON_PYTHONPATH),
+        module_loads=list(settings.REACTION_HUB_SUBMIT_FALCON_MODULES if is_falcon else (submission.get("module_loads") or ["orca/6.1.1"])),
+        venv_activate_path=settings.REACTION_HUB_SUBMIT_FALCON_VENV_ACTIVATE_PATH if is_falcon else str(submission.get("venv_activate_path") or settings.REACTION_HUB_SUBMIT_DEFAULT_VENV_ACTIVATE_PATH),
+        pythonpath_entries=list(settings.REACTION_HUB_SUBMIT_FALCON_PYTHONPATH if is_falcon else (submission.get("pythonpath_entries") or settings.REACTION_HUB_SUBMIT_DEFAULT_PYTHONPATH)),
         spin_multiplicity=submission.get("spin_multiplicity"),
         system_charge=int(source.system_charge or 0),
         n_iter=1,
         use_tddft_optimisation=False,
         run_mode="charge_transfer",
         charge_transfer_config=config,
-        slurm_preset="falcon_htc",
+        slurm_preset="falcon_htc" if is_falcon else "custom",
         submitted_by="mulliken-recovery",
         structure_metadata={
             "source_run_id": source.pk,
@@ -915,7 +948,21 @@ def _validate_analysis_request(operation: str, payload: dict) -> dict:
         "frozen_cluster_spectrum": ({"source_run_id", "system_charge", "nroots"}, set()),
         "targeted_tddft_optimisation": (
             {"source_run_id", "target_wavelength_nm", "nroots"},
-            {"iroot", "qos", "hpc_name", "reservation", "walltime"},
+            {
+                "iroot",
+                "qos",
+                "hpc_name",
+                "reservation",
+                "walltime",
+                "tasks_per_node",
+                "workflow_tasks_per_node",
+                "run_name",
+                "initial_wavefunction_artifact_id",
+                "al_steps_per_iter",
+                "max_al_steps_per_iter",
+                "optimize_to_convergence",
+                "snapshot_single_point",
+            },
         ),
         "tddft_mlneb": (
             {"source_run_id", "target_wavelength_nm"},
@@ -927,6 +974,10 @@ def _validate_analysis_request(operation: str, payload: dict) -> dict:
                 "walltime",
                 "nodes",
                 "tasks_per_node",
+                "workflow_tasks_per_node",
+                "al_steps_per_iter",
+                "max_al_steps_per_iter",
+                "optimize_to_convergence",
                 "fmax",
                 "atom_shift_per_image_A",
                 "min_images",
@@ -952,6 +1003,10 @@ def _validate_analysis_request(operation: str, payload: dict) -> dict:
                 "walltime",
                 "nodes",
                 "tasks_per_node",
+                "workflow_tasks_per_node",
+                "al_steps_per_iter",
+                "max_al_steps_per_iter",
+                "optimize_to_convergence",
                 "fmax",
                 "atom_shift_per_image_A",
                 "min_images",
@@ -976,13 +1031,20 @@ def _validate_analysis_request(operation: str, payload: dict) -> dict:
                 "qos",
                 "reservation",
                 "partition",
+                "slurm_memory",
                 "walltime",
                 "nodes",
                 "tasks_per_node",
+                "workflow_tasks_per_node",
+                "al_steps_per_iter",
+                "max_al_steps_per_iter",
+                "optimize_to_convergence",
                 "fmax",
                 "spin_multiplicity",
                 "system_charge",
                 "active_learning_optimizer",
+                "settings_profile_id",
+                "tda_nroots",
             },
         ),
         "density_analysis": ({"source_run_id", "ct_run_id"}, {"excitation_numbers", "nto_spin", "retain_cubes", "nto_population_only", "ground_state_orbitals_only", "density_workers", "nto_max_pairs", "nto_target_coverage", "ifct_only", "dependency_job_id", "qos", "reservation", "walltime"}),
@@ -1004,6 +1066,34 @@ def _validate_analysis_request(operation: str, payload: dict) -> dict:
                 "reservation",
                 "qos",
                 "partition",
+            },
+        ),
+        "nto_parentage": (
+            {"source_run_id"},
+            {
+                "pristine_run_id",
+                "pristine_mo_run_id",
+                "include_mo_overlap",
+                "complex_states",
+                "reference_states",
+                "wavelength_window_nm",
+                "energy_buffer_ev",
+                "max_pairs",
+                "target_coverage",
+                "min_pair_weight",
+                "direction",
+                "min_cluster_f",
+                "min_complex_ct_pct",
+                "grid_quality",
+                "density_workers",
+                "include_mo_roots",
+                "keep_cubes",
+                "walltime",
+                "hpc_name",
+                "reservation",
+                "qos",
+                "partition",
+                "tasks_per_node",
             },
         ),
         "mep_uvvis_snapshots": (
@@ -1044,6 +1134,10 @@ def _validate_analysis_request(operation: str, payload: dict) -> dict:
                 "walltime",
                 "nodes",
                 "tasks_per_node",
+                "workflow_tasks_per_node",
+                "al_steps_per_iter",
+                "max_al_steps_per_iter",
+                "optimize_to_convergence",
                 "fmax",
                 "max_steps",
                 "dimer_separation",
@@ -1071,6 +1165,28 @@ def _validate_analysis_request(operation: str, payload: dict) -> dict:
                 "staged_seed_file",
                 "prior_trajectories",
                 "restart_from",
+            },
+        ),
+        "mace_finetune": (
+            {"source_run_id", "dataset_xyz"},
+            {"run_name", "model_name", "max_num_epochs", "seed", "lr", "batch_size", "e0s", "atomic_numbers", "foundation_model", "energy_key", "forces_key", "num_samples_pt", "multiheads_finetuning", "forces_weight", "energy_weight", "ema_decay", "hpc_name", "partition", "walltime", "settings_profile_id"},
+        ),
+        "mace_scan_dimer": (
+            {"source_run_id"},
+            {"model_path", "target_atom", "min_distance", "step_size", "fine_step_size", "fmax", "dimer_fmax", "max_steps", "run_name", "hpc_name", "partition", "walltime"},
+        ),
+        "mace_opt": (
+            {"structure_xyz"},
+            {"run_name", "hpc_name", "partition", "walltime", "mace_model_path", "mace_fmax", "mace_max_steps", "mace_default_dtype", "mace_enable_cueq", "settings_profile_id"},
+        ),
+        "alloy_growth": (
+            {"structure_xyz", "add_symbols", "n_additions"},
+            {
+                "addition_sequence", "run_name", "hpc_name", "partition", "walltime",
+                "keep_per_composition", "min_per_composition", "mace_model_path", "mace_fmax",
+                "mace_max_steps", "mace_enable_cueq", "mace_default_dtype", "fix_support", "rattle_parent",
+                "site_symbols", "attachment_symbols", "passive_symbols",
+                "similarity_threshold", "secondary_similarity_threshold", "settings_profile_id", "dependency_job_id",
             },
         ),
     }
@@ -1153,22 +1269,37 @@ def _validate_analysis_request(operation: str, payload: dict) -> dict:
     if operation == "targeted_tddft_optimisation":
         clean["target_wavelength_nm"] = float(clean["target_wavelength_nm"])
         clean["nroots"] = int(clean["nroots"])
-        if not 100 <= clean["target_wavelength_nm"] <= 3000 or not 4 <= clean["nroots"] <= 40:
-            raise ValueError("Targeted TDDFT optimisation requires 100-3000 nm and 4-40 roots")
+        if not 100 <= clean["target_wavelength_nm"] <= 3000 or not 4 <= clean["nroots"] <= 200:
+            raise ValueError("Targeted TDDFT optimisation requires 100-3000 nm and 4-200 roots")
         if "iroot" in clean:
             clean["iroot"] = int(clean["iroot"])
             if not 1 <= clean["iroot"] <= clean["nroots"]:
                 raise ValueError("Targeted TDDFT optimisation requires iroot between 1 and nroots")
         if "qos" in clean:
             clean["qos"] = str(clean["qos"]).strip().casefold()
-            if clean["qos"] not in {"standard", "long", "taskfarm", "reservation"}:
-                raise ValueError("Targeted TDDFT optimisation requires standard, long, taskfarm, or reservation QoS")
+            if clean["qos"] not in {"standard", "long", "short", "taskfarm", "reservation"}:
+                raise ValueError("Targeted TDDFT optimisation requires standard, long, short, taskfarm, or reservation QoS")
         if "reservation" in clean:
             clean["reservation"] = str(clean["reservation"] or "").strip()
         if "walltime" in clean:
             clean["walltime"] = str(clean["walltime"] or "").strip()
         if "hpc_name" in clean:
-            clean["hpc_name"] = str(clean["hpc_name"]).strip().upper()
+            clean["hpc_name"] = str(clean["hpc_name"]).strip()
+    if operation == "nto_parentage":
+        for id_key in ("pristine_run_id", "pristine_mo_run_id"):
+            if id_key in clean and clean[id_key] is not None:
+                clean[id_key] = int(clean[id_key])
+                if clean[id_key] <= 0:
+                    raise ValueError(f"{id_key} must be positive")
+        if "complex_states" in clean and clean["complex_states"] is not None:
+            clean["complex_states"] = [int(v) for v in clean["complex_states"] if int(v) > 0]
+        if "wavelength_window_nm" in clean and clean["wavelength_window_nm"] is not None:
+            lo, hi = clean["wavelength_window_nm"]
+            clean["wavelength_window_nm"] = [float(lo), float(hi)]
+        for k in ("hpc_name", "qos", "partition", "walltime", "reservation"):
+            if k in clean:
+                val = str(clean[k]).strip()
+                clean[k] = val.upper() if k == "hpc_name" else (val.lower() if k in {"qos", "partition"} else val)
     if operation in {"tddft_mlneb", "dft_mlneb"}:
         if operation == "tddft_mlneb":
             clean["target_wavelength_nm"] = float(clean["target_wavelength_nm"])
@@ -1249,7 +1380,7 @@ def _validate_analysis_request(operation: str, payload: dict) -> dict:
     if "dependency_job_id" in clean:
         if type(clean["dependency_job_id"]) is not int or clean["dependency_job_id"] <= 0:
             raise ValueError("dependency_job_id must be a positive database job ID")
-        if not clean.get("ifct_only"):
+        if operation != "alloy_growth" and not clean.get("ifct_only"):
             raise ValueError("A density dependency is supported only for IFCT-only analysis")
     if clean.get("ground_state_orbitals_only"):
         if clean.get("excitation_numbers") or clean.get("nto_population_only"):
@@ -1275,6 +1406,20 @@ def _validate_analysis_request(operation: str, payload: dict) -> dict:
             clean["walltime"] = str(clean["walltime"]).strip()
         if "hpc_name" in clean:
             clean["hpc_name"] = str(clean["hpc_name"]).strip()
+    if operation == "nto_parentage":
+        for id_key in ("pristine_run_id", "pristine_mo_run_id"):
+            if id_key in clean and clean[id_key] is not None:
+                clean[id_key] = int(clean[id_key])
+                if clean[id_key] <= 0:
+                    raise ValueError(f"{id_key} must be positive")
+        if "complex_states" in clean and clean["complex_states"] is not None:
+            clean["complex_states"] = [int(v) for v in clean["complex_states"] if int(v) > 0]
+        if "wavelength_window_nm" in clean and clean["wavelength_window_nm"] is not None:
+            lo, hi = clean["wavelength_window_nm"]
+            clean["wavelength_window_nm"] = [float(lo), float(hi)]
+        for k in ("hpc_name", "qos", "partition", "walltime", "reservation"):
+            if k in clean:
+                clean[k] = str(clean[k]).strip()
     if operation == "mep_uvvis_snapshots":
         if "initial_wavefunction_artifact_id" in clean and (
             type(clean["initial_wavefunction_artifact_id"]) is not int or clean["initial_wavefunction_artifact_id"] <= 0
@@ -1657,18 +1802,68 @@ done
     }
 
 
-def _dispatch_analysis_request(operation: str, payload: dict) -> dict:
-    """Dispatch stable, allowlisted analysis templates without loading campaign code."""
-    import uuid
-    import sys, importlib
-    if "pytest" not in sys.modules:
-        for m in ["core.openssh", "jobs.tasks", "reaction_hub.jobs.tasks", "jobs.submission", "reaction_hub.jobs.submission"]:
-            if m in sys.modules:
-                importlib.reload(sys.modules[m])
+def _is_retryable_submission_error(exc: Exception) -> bool:
+    from .submission import QueueCapacityUnavailable
 
-    operation = str(operation or "").strip().casefold()
-    clean = _validate_analysis_request(operation, payload)
+    if isinstance(exc, QueueCapacityUnavailable):
+        return True
+    detail = str(exc or "").lower()
+    remote_output = detail.split("remote output:", 1)[1] if "remote output:" in detail else detail
+    permanent_markers = (
+        "permission denied",
+        "authentication failed",
+        "remote command failed (32",
+        "unable to parse scheduler job id",
+    )
+    if any(marker in detail for marker in permanent_markers):
+        return False
+    if "run directory already exists" in remote_output:
+        return False
+    transient_markers = (
+        "connection closed",
+        "connection reset",
+        "broken pipe",
+        "timed out",
+        "banner exchange",
+        "temporary failure",
+        "kex_exchange_identification",
+        "connection refused",
+    )
+    return any(marker in detail for marker in transient_markers)
+
+
+def _active_celery_task():
+    from celery import current_task
+
+    underlying = current_task._get_current_object() if hasattr(current_task, "_get_current_object") else current_task
+    return underlying if underlying is not None else submit_analysis_request_task
+
+
+def _is_active_async_celery_task() -> bool:
+    req = getattr(_active_celery_task(), "request", None)
+    return bool(req and getattr(req, "id", None) and not getattr(req, "called_directly", False))
+
+
+def _maybe_retry_analysis_request(exc: Exception, *, operation: str, payload: dict) -> None:
+    from .submission import QueueCapacityUnavailable
+
+    if not _is_retryable_submission_error(exc):
+        return
+    base = 120 if isinstance(exc, QueueCapacityUnavailable) else 45
+    seed = int(payload.get("source_run_id") or payload.get("job_id") or 0)
+    countdown = base + (seed % 30)
+    task_obj = _active_celery_task()
+    if isinstance(exc, QueueCapacityUnavailable):
+        raise task_obj.retry(countdown=countdown, max_retries=None)
+    raise task_obj.retry(exc=exc, countdown=countdown, max_retries=None)
+
+
+def _execute_analysis_operation(operation: str, clean: dict) -> dict:
+    import uuid
+
     if operation == "mulliken_recovery":
+        import sys
+
         tasks_mod = sys.modules.get("jobs.tasks") or sys.modules.get("reaction_hub.jobs.tasks")
         exec_fn = getattr(tasks_mod, "_execute_mulliken_recovery_task", _execute_mulliken_recovery_task)
         return exec_fn(source_run_id=clean["source_run_id"])
@@ -1685,6 +1880,8 @@ def _dispatch_analysis_request(operation: str, payload: dict) -> dict:
     if operation == "dft_optimisation":
         return _submit_dft_optimisation(**clean)
     if operation == "job_diagnostics":
+        import sys
+
         tasks_mod = sys.modules.get("jobs.tasks") or sys.modules.get("reaction_hub.jobs.tasks")
         if tasks_mod and hasattr(tasks_mod, "_job_diagnostics"):
             return tasks_mod._job_diagnostics(**clean)
@@ -1693,12 +1890,22 @@ def _dispatch_analysis_request(operation: str, payload: dict) -> dict:
         return _job_cancel(**clean)
     if operation == "mep_state_tracking":
         return _submit_mep_state_tracking_run(**clean)
+    if operation == "nto_parentage":
+        return _submit_nto_parentage_run(**clean)
     if operation == "mep_uvvis_snapshots":
         return _submit_mep_uvvis_snapshots(**clean)
     if operation == "ts_vibrations_gradient":
         return _submit_ts_vibrations_gradient_run(**clean)
     if operation == "dimer_refine":
         return _submit_dimer_refinement(**clean)
+    if operation == "mace_finetune":
+        return _submit_mace_finetune(**clean)
+    if operation == "mace_scan_dimer":
+        return _submit_mace_scan_dimer(**clean)
+    if operation == "mace_opt":
+        return _submit_mace_opt(**clean)
+    if operation == "alloy_growth":
+        return _submit_alloy_growth(**clean)
 
     if operation == "density_analysis" and not clean.get("ifct_only") and any(key in clean for key in ("qos", "reservation", "walltime")):
         # The stable worker dispatcher reloads this helper; no new registered task is needed.
@@ -1745,6 +1952,30 @@ def _dispatch_analysis_request(operation: str, payload: dict) -> dict:
         "task_id": child_id,
         **clean,
     }
+
+
+def _dispatch_analysis_request(operation: str, payload: dict) -> dict:
+    """Dispatch stable, allowlisted analysis templates without loading campaign code."""
+    from contextlib import nullcontext
+    import sys, importlib
+    from .submission import nonblocking_queue_capacity
+
+    if "pytest" not in sys.modules:
+        for m in ["core.openssh", "jobs.tasks", "reaction_hub.jobs.tasks", "jobs.submission", "reaction_hub.jobs.submission"]:
+            if m in sys.modules:
+                importlib.reload(sys.modules[m])
+
+    operation = str(operation or "").strip().casefold()
+    clean = _validate_analysis_request(operation, payload)
+    is_async_task = _is_active_async_celery_task()
+    capacity_ctx = nonblocking_queue_capacity() if is_async_task else nullcontext()
+    try:
+        with capacity_ctx:
+            return _execute_analysis_operation(operation, clean)
+    except Exception as exc:
+        if is_async_task:
+            _maybe_retry_analysis_request(exc, operation=operation, payload=clean)
+        raise
 
 @shared_task(base=SingleFlightTask, acks_late=True, reject_on_worker_lost=True)
 def submit_analysis_request_task(operation: str, payload: dict) -> dict:
@@ -1862,6 +2093,14 @@ def _submit_targeted_tddft_optimisation(
     hpc_name: str | None = None,
     reservation: str = "",
     walltime: str = "",
+    tasks_per_node: int | None = None,
+    workflow_tasks_per_node: int | None = None,
+    run_name: str = "",
+    initial_wavefunction_artifact_id: int | None = None,
+    al_steps_per_iter: int | None = None,
+    max_al_steps_per_iter: int | None = 25,
+    optimize_to_convergence: bool = True,
+    snapshot_single_point: bool = False,
 ) -> dict:
     """Optimise the selected excited-state surface from an existing geometry."""
     import uuid
@@ -1886,6 +2125,14 @@ def _submit_targeted_tddft_optimisation(
         existing_filters["metadata__structure__qos"] = qos
     if reservation:
         existing_filters["metadata__structure__reservation"] = reservation
+    if al_steps_per_iter is not None:
+        existing_filters["metadata__structure__al_steps_per_iter"] = int(al_steps_per_iter)
+    if not optimize_to_convergence:
+        existing_filters["metadata__structure__optimize_to_convergence"] = False
+    if workflow_tasks_per_node is not None:
+        existing_filters["metadata__structure__workflow_tasks_per_node"] = int(workflow_tasks_per_node)
+    if snapshot_single_point:
+        existing_filters["metadata__structure__snapshot_single_point"] = True
     existing = (
         WorkflowRun.objects.filter(**existing_filters)
         .exclude(status__in={"failed", "cancelled", "deleted"})
@@ -1895,7 +2142,44 @@ def _submit_targeted_tddft_optimisation(
     if existing is not None:
         return {"status": "existing", "source_run_id": source.pk, "workflow_run_id": existing.pk}
     submission = (source.metadata or {}).get("submission") or {}
-    single_constraints = {"tddft_scan_nroots": nroots}
+    single_constraints = (
+        {
+            "snapshot_single_point": True,
+            "final_tddft_spectrum": True,
+            "final_tddft_nroots": nroots,
+            "final_tddft_nroots_mode": "manual",
+        }
+        if snapshot_single_point
+        else {"tddft_scan_nroots": nroots}
+    )
+    if not snapshot_single_point and al_steps_per_iter is not None:
+        single_constraints["al_steps_per_iter"] = int(al_steps_per_iter)
+    if not snapshot_single_point and max_al_steps_per_iter is not None:
+        single_constraints["max_al_steps_per_iter"] = int(max_al_steps_per_iter)
+    if not snapshot_single_point and not optimize_to_convergence:
+        single_constraints["optimize_to_convergence"] = False
+    target_hpc = hpc_name or (source.hpc_system.name if getattr(source, "hpc_system", None) else "FALCON")
+    hpc_system = HPCSystem.objects.get(name__iexact=target_hpc, is_active=True)
+    if initial_wavefunction_artifact_id is None:
+        from results.models import Artifact
+        gbw_seed = (
+            Artifact.objects.filter(
+                workflow_run_id=source.pk,
+                path__endswith="orca.gbw",
+                job__hpc_system_id=hpc_system.pk,
+            )
+            .order_by("-id")
+            .first()
+        )
+        if gbw_seed is not None:
+            initial_wavefunction_artifact_id = gbw_seed.pk
+    if initial_wavefunction_artifact_id is not None:
+        single_constraints["initial_wavefunction_artifact_id"] = int(initial_wavefunction_artifact_id)
+    else:
+        source_job = source.jobs.filter(hpc_system_id=hpc_system.pk).order_by("-id").first()
+        source_gbw_dir = str((source_job.remote_workdir if source_job else "") or source.working_directory or "").strip()
+        if source_gbw_dir:
+            single_constraints["source_gbw_dir"] = source_gbw_dir
     structure_metadata = {
         "purpose": "targeted_tddft_optimisation",
         "source_run_id": source.pk,
@@ -1910,8 +2194,16 @@ def _submit_targeted_tddft_optimisation(
         structure_metadata["qos"] = qos
     if reservation:
         structure_metadata["reservation"] = reservation
-    target_hpc = hpc_name or (source.hpc_system.name if getattr(source, "hpc_system", None) else "FALCON")
-    hpc_system = HPCSystem.objects.get(name__iexact=target_hpc, is_active=True)
+    if al_steps_per_iter is not None:
+        structure_metadata["al_steps_per_iter"] = int(al_steps_per_iter)
+    if max_al_steps_per_iter is not None:
+        structure_metadata["max_al_steps_per_iter"] = int(max_al_steps_per_iter)
+    if not optimize_to_convergence:
+        structure_metadata["optimize_to_convergence"] = False
+    if workflow_tasks_per_node is not None:
+        structure_metadata["workflow_tasks_per_node"] = int(workflow_tasks_per_node)
+    if snapshot_single_point:
+        structure_metadata["snapshot_single_point"] = True
     is_falcon = hpc_system.name.upper() == "FALCON"
     if is_falcon:
         structure_metadata["hpc_name"] = "FALCON"
@@ -1926,12 +2218,12 @@ def _submit_targeted_tddft_optimisation(
     if active_res:
         reservation = active_res
         qos = "reservation" if qos in {"", "standard", "reservation"} else qos
-    effective_walltime = walltime or ("24:00:00" if is_falcon else ("24:00:00" if qos == "reservation" else ("48:00:00" if qos == "long" else "24:00:00")))
+    effective_walltime = walltime or ("24:00:00" if is_falcon else ("24:00:00" if qos == "reservation" else ("48:00:00" if qos == "long" else ("00:20:00" if qos == "short" else "24:00:00"))))
     result = submit_slurm_workflow_run(
         workflow=source.workflow,
         hpc_system=hpc_system,
         settings_profile=source.settings_profile,
-        run_name=(
+        run_name=run_name or (
             f"{source.run_name[:70]}_TDA_opt_S{iroot}_from_{source.pk}_{uuid.uuid4().hex[:8]}"
             if iroot is not None
             else f"{source.run_name[:80]}_TDA_opt_{target_wavelength_nm:.1f}nm_from_{source.pk}_{uuid.uuid4().hex[:8]}"
@@ -1961,7 +2253,8 @@ def _submit_targeted_tddft_optimisation(
         reservation="" if is_falcon else reservation,
         walltime=effective_walltime,
         nodes=1,
-        tasks_per_node=48 if is_falcon else 128,
+        tasks_per_node=int(tasks_per_node) if tasks_per_node is not None else (48 if is_falcon else (72 if target_hpc.upper() == "CIRRUS" else 128)),
+        workflow_tasks_per_node=int(workflow_tasks_per_node) if workflow_tasks_per_node is not None else None,
         cpus_per_task=1,
         module_loads=(
             list(settings.REACTION_HUB_SUBMIT_FALCON_MODULES)
@@ -1982,7 +2275,7 @@ def _submit_targeted_tddft_optimisation(
         system_charge=int(source.system_charge or 0),
         target_wavelength_nm=target_wavelength_nm,
         n_iter=1,
-        use_tddft_optimisation=True,
+        use_tddft_optimisation=not snapshot_single_point,
         run_mode="single_optimisation",
         single_constraints_config=single_constraints,
         slurm_preset="falcon_htc" if is_falcon else "custom",
@@ -2183,6 +2476,375 @@ def enqueue_tddft_mlneb(
     return enqueue_analysis_request("tddft_mlneb", payload)
 
 
+def _submit_mace_finetune(
+    source_run_id: int,
+    dataset_xyz: str,
+    run_name: str = "",
+    model_name: str = "Profile11_omat_medium",
+    max_num_epochs: int = 300,
+    seed: int = 1337,
+    lr: float | None = None,
+    batch_size: int | None = None,
+    e0s: str = "{1:-13.52188461326419, 6:-1029.2134018491897, 7:-1484.6889799359597, 8:-2041.852946754974, 22:-1576.0134329769937, 29:-5335.713689516051, 79:-3683.00441651532}",
+    atomic_numbers: str = "[1, 6, 7, 8, 22, 29, 79]",
+    foundation_model: str = "/srv/research/mace_models/mace-omat-0-medium.model",
+    energy_key: str = "energy",
+    forces_key: str = "forces",
+    num_samples_pt: int = 2000,
+    multiheads_finetuning: bool = True,
+    forces_weight: float | None = None,
+    energy_weight: float | None = None,
+    ema_decay: float | None = None,
+    hpc_name: str = "TRH408",
+    partition: str = "main",
+    walltime: str = "24:00:00",
+    settings_profile_id: int | None = None,
+) -> dict:
+    """Submit a MACE multi-head fine-tuning + select_head job via submit_slurm_workflow_run."""
+    import uuid
+    from django.apps import apps
+    from django.conf import settings
+    from workflows.models import WorkflowRun
+    from .models import HPCSystem
+    from .submission import submit_slurm_workflow_run
+
+    source = WorkflowRun.objects.select_related("workflow", "settings_profile").get(pk=source_run_id)
+    hpc_system = HPCSystem.objects.get(name=hpc_name.upper(), is_active=True)
+    effective_run_name = run_name or f"{model_name}_ft_{uuid.uuid4().hex[:8]}"
+    profile = (
+        apps.get_model("references", "CalculationSettingsProfile").objects.get(pk=int(settings_profile_id))
+        if settings_profile_id is not None
+        else source.settings_profile
+    )
+    remote_runs_root = str(
+        getattr(settings, "REACTION_HUB_SUBMIT_TRH408_REMOTE_RUNS_ROOT", "/home/{username}/reaction_hub_runs")
+    ).replace("{username}", str(hpc_system.username or "supervisor"))
+    res = submit_slurm_workflow_run(
+        workflow=source.workflow,
+        hpc_system=hpc_system,
+        settings_profile=profile,
+        run_name=effective_run_name,
+        structure_xyz=dataset_xyz,
+        remote_runs_root=remote_runs_root,
+        scratch_base=str(getattr(settings, "REACTION_HUB_SUBMIT_TRH408_SCRATCH_BASE", "")),
+        account="",
+        partition=partition,
+        qos="",
+        walltime=walltime,
+        nodes=1,
+        tasks_per_node=1,
+        cpus_per_task=1,
+        module_loads=list(getattr(settings, "REACTION_HUB_SUBMIT_TRH408_MODULES", [])),
+        venv_activate_path=str(
+            getattr(settings, "REACTION_HUB_SUBMIT_TRH408_VENV_ACTIVATE_PATH", "/srv/research/mace_venv/bin/activate")
+        ),
+        pythonpath_entries=list(getattr(settings, "REACTION_HUB_SUBMIT_TRH408_PYTHONPATH", [])),
+        n_iter=1,
+        use_tddft_optimisation=False,
+        fmax=0.01,
+        run_mode="mace_finetune",
+        mace_finetune_config={
+            "dataset_filename": "input_structure.extxyz",
+            "model_name": model_name,
+            "max_num_epochs": int(max_num_epochs),
+            "seed": int(seed),
+            "lr": float(lr if lr is not None else (0.0001 if multiheads_finetuning else 0.001)),
+            "batch_size": int(batch_size if batch_size is not None else (16 if multiheads_finetuning else 8)),
+            "valid_batch_size": int(batch_size if batch_size is not None else (16 if multiheads_finetuning else 8)),
+            "e0s": e0s,
+            "atomic_numbers": atomic_numbers,
+            "foundation_model": foundation_model,
+            "energy_key": energy_key,
+            "forces_key": forces_key,
+            "num_samples_pt": int(num_samples_pt),
+            "multiheads_finetuning": bool(multiheads_finetuning),
+            "forces_weight": float(forces_weight if forces_weight is not None else (100.0 if multiheads_finetuning else 10.0)),
+            "energy_weight": float(energy_weight if energy_weight is not None else (1.0 if multiheads_finetuning else 10.0)),
+            "ema_decay": float(ema_decay if ema_decay is not None else (0.99 if multiheads_finetuning else 0.999)),
+        },
+        slurm_preset="trh408_mace_gpu",
+        submitted_by="codex-mace-finetune",
+        wait_for_queue_capacity=False,
+    )
+    return {
+        "status": "submitted" if res.scheduler_job_id else "queued_locally",
+        "source_run_id": source.pk,
+        "workflow_run_id": res.workflow_run_id,
+        "job_record_id": res.job_record_id,
+        "scheduler_job_id": res.scheduler_job_id,
+        "run_name": effective_run_name,
+    }
+
+
+def _submit_mace_scan_dimer(
+    source_run_id: int,
+    model_path: str = "/home/user/reaction_hub_runs/profile11_mace_ft_350ep/Profile11_omat_medium_350ep_single_default.model",
+    target_atom: str = "O",
+    min_distance: float = 1.0,
+    step_size: float = 0.10,
+    fine_step_size: float = 0.05,
+    fmax: float = 0.03,
+    dimer_fmax: float = 0.02,
+    max_steps: int = 150,
+    run_name: str = "",
+    hpc_name: str = "TRH408",
+    partition: str = "main",
+    walltime: str = "02:00:00",
+) -> dict:
+    """Submit a constrained MACE bond-shortening scan + unconstrained MACE dimer TS job on TRH408."""
+    import uuid
+    from django.conf import settings
+    from workflows.models import WorkflowRun
+    from .models import HPCSystem
+    from .submission import submit_slurm_workflow_run
+
+    source = WorkflowRun.objects.select_related("workflow", "settings_profile").get(pk=source_run_id)
+    hpc_system = HPCSystem.objects.get(name=hpc_name.upper(), is_active=True)
+    effective_run_name = run_name or f"mace_{target_atom.upper()}H_scan_dimer_{source.pk}_{uuid.uuid4().hex[:6]}"
+    remote_runs_root = str(
+        getattr(settings, "REACTION_HUB_SUBMIT_TRH408_REMOTE_RUNS_ROOT", "/home/{username}/reaction_hub_runs")
+    ).replace("{username}", str(hpc_system.username or "supervisor"))
+    res = submit_slurm_workflow_run(
+        workflow=source.workflow,
+        hpc_system=hpc_system,
+        settings_profile=source.settings_profile,
+        run_name=effective_run_name,
+        structure_xyz=_final_structure_xyz(source),
+        remote_runs_root=remote_runs_root,
+        scratch_base=str(getattr(settings, "REACTION_HUB_SUBMIT_TRH408_SCRATCH_BASE", "")),
+        account="",
+        partition=partition,
+        qos="",
+        walltime=walltime,
+        nodes=1,
+        tasks_per_node=1,
+        cpus_per_task=1,
+        module_loads=list(getattr(settings, "REACTION_HUB_SUBMIT_TRH408_MODULES", [])),
+        venv_activate_path=str(
+            getattr(settings, "REACTION_HUB_SUBMIT_TRH408_VENV_ACTIVATE_PATH", "/srv/research/mace_venv/bin/activate")
+        ),
+        pythonpath_entries=list(getattr(settings, "REACTION_HUB_SUBMIT_TRH408_PYTHONPATH", [])),
+        n_iter=1,
+        use_tddft_optimisation=False,
+        fmax=float(dimer_fmax),
+        run_mode="mace_scan_dimer",
+        mace_scan_dimer_config={
+            "input_filename": "input_structure.extxyz",
+            "model_path": model_path,
+            "target_atom": target_atom.upper(),
+            "min_distance": float(min_distance),
+            "step_size": float(step_size),
+            "fine_step_size": float(fine_step_size),
+            "fmax": float(fmax),
+            "dimer_fmax": float(dimer_fmax),
+            "max_steps": int(max_steps),
+        },
+        slurm_preset="custom",
+        submitted_by="mace-scan-dimer",
+        structure_metadata={"source_run_id": source.pk, "purpose": "mace_scan_dimer"},
+    )
+    return {
+        "status": "submitted" if res.scheduler_job_id else "queued_locally",
+        "source_run_id": source.pk,
+        "workflow_run_id": res.workflow_run_id,
+        "job_record_id": res.job_record_id,
+        "scheduler_job_id": res.scheduler_job_id,
+    }
+
+
+def _submit_mace_opt(
+    structure_xyz: str,
+    run_name: str = "",
+    hpc_name: str = "TRH408",
+    partition: str = "",
+    walltime: str = "02:00:00",
+    mace_model_path: str = "/srv/research/mace_models/mace-omat-0-medium.model",
+    mace_fmax: float = 0.05,
+    mace_max_steps: int = 250,
+    mace_default_dtype: str = "float32",
+    mace_enable_cueq: bool = True,
+    settings_profile_id: int | None = None,
+) -> dict:
+    """Relax one or more structures with MACE on TRH408 via optimize_alloy_nanocluster."""
+    import uuid
+    from django.apps import apps
+    from django.conf import settings
+    from workflows.models import WorkflowDefinition
+    from .models import HPCSystem
+    from .submission import submit_slurm_workflow_run
+
+    hpc_system = HPCSystem.objects.get(name=hpc_name.upper(), is_active=True)
+    workflow, _ = WorkflowDefinition.objects.get_or_create(
+        code_path="utilities/similarity/alloy_nanocluster_growth_workflow.py",
+        defaults={"name": "Alloy nanocluster growth (utilities)", "description": "Stoichiometry/composition-controlled MACE cluster growth."},
+    )
+    profile = (
+        apps.get_model("references", "CalculationSettingsProfile").objects.get(pk=int(settings_profile_id))
+        if settings_profile_id is not None
+        else apps.get_model("references", "CalculationSettingsProfile").objects.filter(approved=True).order_by("pk").first()
+    )
+    remote_runs_root = str(
+        getattr(settings, "REACTION_HUB_SUBMIT_TRH408_REMOTE_RUNS_ROOT", "/home/{username}/reaction_hub_runs")
+    ).replace("{username}", str(hpc_system.username or "supervisor"))
+    res = submit_slurm_workflow_run(
+        workflow=workflow,
+        hpc_system=hpc_system,
+        settings_profile=profile,
+        run_name=run_name or f"mace_opt_{uuid.uuid4().hex[:8]}",
+        structure_xyz=structure_xyz,
+        remote_runs_root=remote_runs_root,
+        scratch_base=str(getattr(settings, "REACTION_HUB_SUBMIT_TRH408_SCRATCH_BASE", "")),
+        account="",
+        partition=partition,
+        qos="",
+        walltime=walltime,
+        nodes=1,
+        tasks_per_node=1,
+        cpus_per_task=1,
+        module_loads=list(getattr(settings, "REACTION_HUB_SUBMIT_TRH408_MODULES", [])),
+        venv_activate_path=str(
+            getattr(settings, "REACTION_HUB_SUBMIT_TRH408_VENV_ACTIVATE_PATH", "/srv/research/mace_venv/bin/activate")
+        ),
+        pythonpath_entries=list(getattr(settings, "REACTION_HUB_SUBMIT_TRH408_PYTHONPATH", [])),
+        n_iter=1,
+        use_tddft_optimisation=False,
+        fmax=float(mace_fmax),
+        run_mode="alloy_growth",
+        alloy_config={
+            "optimize_seed_only": True,
+            "output_root": "scratch/alloy_growth",
+            "mace_model_path": str(mace_model_path),
+            "mace_device": "cuda",
+            "mace_fmax": float(mace_fmax),
+            "mace_max_steps": int(mace_max_steps),
+            "mace_default_dtype": str(mace_default_dtype),
+            "mace_enable_cueq": bool(mace_enable_cueq),
+        },
+        slurm_preset="trh408_mace_gpu",
+        submitted_by="codex-mace-opt",
+        wait_for_queue_capacity=False,
+    )
+    return {
+        "status": "submitted" if res.scheduler_job_id else "queued_locally",
+        "workflow_run_id": res.workflow_run_id,
+        "job_record_id": res.job_record_id,
+        "scheduler_job_id": res.scheduler_job_id,
+        "run_name": run_name or f"mace_opt_{res.workflow_run_id}",
+    }
+
+
+def _submit_alloy_growth(
+    structure_xyz: str,
+    add_symbols: list[str],
+    n_additions: int,
+    addition_sequence: list[str] | None = None,
+    run_name: str = "",
+    hpc_name: str = "TRH408",
+    partition: str = "",
+    walltime: str = "24:00:00",
+    keep_per_composition: int = 5,
+    min_per_composition: int = 1,
+    mace_model_path: str = "/srv/research/mace_models/mace-omat-0-medium.model",
+    mace_fmax: float = 0.05,
+    mace_max_steps: int = 250,
+    mace_enable_cueq: bool = True,
+    mace_default_dtype: str = "float32",
+    fix_support: bool = False,
+    rattle_parent: bool = False,
+    site_symbols: list[str] | None = None,
+    attachment_symbols: list[str] | None = None,
+    passive_symbols: list[str] | None = None,
+    similarity_threshold: float = 0.9999,
+    secondary_similarity_threshold: float | None = 0.9999,
+    settings_profile_id: int | None = None,
+    dependency_job_id: str | int = "",
+) -> dict:
+    """Submit an alloy/cluster growth MACE screening workflow on TRH408."""
+    import uuid
+    from django.apps import apps
+    from django.conf import settings
+    from workflows.models import WorkflowDefinition
+    from .models import HPCSystem
+    from .submission import submit_slurm_workflow_run
+
+    hpc_system = HPCSystem.objects.get(name=hpc_name.upper(), is_active=True)
+    workflow, _ = WorkflowDefinition.objects.get_or_create(
+        code_path="utilities/similarity/alloy_nanocluster_growth_workflow.py",
+        defaults={"name": "Alloy nanocluster growth (utilities)", "description": "Stoichiometry/composition-controlled MACE cluster growth."},
+    )
+    profile = (
+        apps.get_model("references", "CalculationSettingsProfile").objects.get(pk=int(settings_profile_id))
+        if settings_profile_id is not None
+        else apps.get_model("references", "CalculationSettingsProfile").objects.filter(approved=True).order_by("pk").first()
+    )
+    remote_runs_root = str(
+        getattr(settings, "REACTION_HUB_SUBMIT_TRH408_REMOTE_RUNS_ROOT", "/home/{username}/reaction_hub_runs")
+    ).replace("{username}", str(hpc_system.username or "supervisor"))
+    alloy_config = {
+        "add_symbols": list(add_symbols),
+        "n_additions": int(n_additions),
+        "output_root": "scratch/alloy_growth",
+        "keep_per_composition": int(keep_per_composition),
+        "min_per_composition": int(min_per_composition),
+        "mace_model_path": str(mace_model_path),
+        "mace_device": "cuda",
+        "mace_fmax": float(mace_fmax),
+        "mace_max_steps": int(mace_max_steps),
+        "mace_enable_cueq": bool(mace_enable_cueq),
+        "mace_default_dtype": str(mace_default_dtype),
+        "fix_support": bool(fix_support),
+        "rattle_parent": bool(rattle_parent),
+        "similarity_threshold": float(similarity_threshold),
+    }
+    if addition_sequence is not None:
+        alloy_config["addition_sequence"] = list(addition_sequence)
+    if site_symbols is not None:
+        alloy_config["site_symbols"] = list(site_symbols)
+    if attachment_symbols is not None:
+        alloy_config["attachment_symbols"] = list(attachment_symbols)
+    if passive_symbols is not None:
+        alloy_config["passive_symbols"] = list(passive_symbols)
+    if secondary_similarity_threshold is not None:
+        alloy_config["secondary_similarity_threshold"] = float(secondary_similarity_threshold)
+    res = submit_slurm_workflow_run(
+        workflow=workflow,
+        hpc_system=hpc_system,
+        settings_profile=profile,
+        run_name=run_name or f"alloy_growth_{uuid.uuid4().hex[:8]}",
+        structure_xyz=structure_xyz,
+        remote_runs_root=remote_runs_root,
+        scratch_base=str(getattr(settings, "REACTION_HUB_SUBMIT_TRH408_SCRATCH_BASE", "")),
+        account="",
+        partition=partition,
+        qos="",
+        walltime=walltime,
+        nodes=1,
+        tasks_per_node=1,
+        cpus_per_task=1,
+        module_loads=list(getattr(settings, "REACTION_HUB_SUBMIT_TRH408_MODULES", [])),
+        venv_activate_path=str(
+            getattr(settings, "REACTION_HUB_SUBMIT_TRH408_VENV_ACTIVATE_PATH", "/srv/research/mace_venv/bin/activate")
+        ),
+        pythonpath_entries=list(getattr(settings, "REACTION_HUB_SUBMIT_TRH408_PYTHONPATH", [])),
+        n_iter=1,
+        use_tddft_optimisation=False,
+        fmax=float(mace_fmax),
+        run_mode="alloy_growth",
+        alloy_config=alloy_config,
+        slurm_preset="trh408_mace_gpu",
+        submitted_by="codex-alloy-growth",
+        dependency_job_id=str(dependency_job_id or ""),
+        wait_for_queue_capacity=False,
+    )
+    return {
+        "status": "submitted" if res.scheduler_job_id else "queued_locally",
+        "workflow_run_id": res.workflow_run_id,
+        "job_record_id": res.job_record_id,
+        "scheduler_job_id": res.scheduler_job_id,
+        "run_name": run_name or f"alloy_growth_{res.workflow_run_id}",
+    }
+
+
 def enqueue_dft_optimisation(
     source_run_id: int,
     image_index: int | None = None,
@@ -2204,20 +2866,27 @@ def _submit_dft_optimisation(
     qos: str = "standard",
     reservation: str = "",
     partition: str = "standard",
+    slurm_memory: str = "",
     walltime: str = "24:00:00",
     nodes: int = 1,
     tasks_per_node: int = 128,
+    workflow_tasks_per_node: int | None = None,
+    al_steps_per_iter: int | None = None,
+    max_al_steps_per_iter: int | None = 25,
+    optimize_to_convergence: bool = True,
     fmax: float = 0.01,
     spin_multiplicity: int = 1,
     system_charge: int = 0,
     active_learning_optimizer: str = "bfgs",
+    settings_profile_id: int | None = None,
+    tda_nroots: int | None = None,
 ) -> dict:
     import uuid
     from django.conf import settings
     from workflows.models import WorkflowDefinition, WorkflowRun
     from .geometry import atoms_to_extxyz
     from .models import HPCSystem
-    from .submission import submit_slurm_workflow_run
+    from .submission import _falcon_default_tasks_per_node, submit_slurm_workflow_run
 
     source = WorkflowRun.objects.select_related("workflow", "settings_profile").get(pk=source_run_id)
     if not structure_xyz:
@@ -2241,12 +2910,52 @@ def _submit_dft_optimisation(
     )
     hpc_system = HPCSystem.objects.get(name=hpc_name.upper(), is_active=True)
     is_falcon = hpc_system.name.upper() == "FALCON"
+    is_cirrus = hpc_system.name.upper() == "CIRRUS"
     submission = dict((source.metadata or {}).get("submission") or {})
+    effective_partition = (
+        ("htc_genoa" if str(partition or "").strip().casefold() in {"", "standard"} else str(partition).strip())
+        if is_falcon
+        else partition
+    )
+    effective_tasks_per_node = (
+        (_falcon_default_tasks_per_node(effective_partition) if int(tasks_per_node) == 128 else int(tasks_per_node))
+        if is_falcon
+        else (72 if is_cirrus and int(tasks_per_node) == 128 else int(tasks_per_node))
+    )
+    effective_workflow_tasks_per_node = (
+        int(workflow_tasks_per_node)
+        if workflow_tasks_per_node is not None
+        else None
+    )
 
+    from django.apps import apps
+    profile = (
+        apps.get_model("references", "CalculationSettingsProfile").objects.get(pk=int(settings_profile_id))
+        if settings_profile_id is not None
+        else source.settings_profile
+    )
+    single_constraints = {
+        **({"al_steps_per_iter": int(al_steps_per_iter)} if al_steps_per_iter is not None else {}),
+        **({"max_al_steps_per_iter": int(max_al_steps_per_iter)} if max_al_steps_per_iter is not None else {}),
+        **({"optimize_to_convergence": False} if not optimize_to_convergence else {}),
+    }
+    if tda_nroots is not None:
+        single_constraints.update({
+            "snapshot_single_point": True,
+            "final_tddft_spectrum": True,
+            "cluster_tddft_difference_spectrum": False,
+            "charge_transfer_spectrum": False,
+            "final_tddft_nroots": int(tda_nroots),
+            "final_tddft_nroots_mode": "manual",
+        })
+        source_job = source.jobs.filter(hpc_system_id=hpc_system.pk).order_by("-id").first()
+        source_gbw_dir = str((source_job.remote_workdir if source_job else "") or source.working_directory or "").strip()
+        if source_gbw_dir:
+            single_constraints["source_gbw_dir"] = source_gbw_dir
     result = submit_slurm_workflow_run(
         workflow=workflow,
         hpc_system=hpc_system,
-        settings_profile=source.settings_profile,
+        settings_profile=profile,
         run_name=run_name,
         structure_xyz=structure_xyz,
         remote_runs_root=(
@@ -2261,12 +2970,14 @@ def _submit_dft_optimisation(
             str(settings.REACTION_HUB_SUBMIT_FALCON_DEFAULT_ACCOUNT)
             if is_falcon else str(submission.get("account") or settings.REACTION_HUB_SUBMIT_DEFAULT_ACCOUNT or "SLURM_ACCOUNT")
         ),
-        partition="htc_genoa" if is_falcon else partition,
+        partition=effective_partition,
         qos="" if is_falcon else qos,
         reservation="" if is_falcon else reservation,
+        slurm_memory=slurm_memory,
         walltime=walltime,
         nodes=nodes,
-        tasks_per_node=48 if is_falcon else tasks_per_node,
+        tasks_per_node=effective_tasks_per_node,
+        workflow_tasks_per_node=effective_workflow_tasks_per_node,
         cpus_per_task=1,
         module_loads=list(settings.REACTION_HUB_SUBMIT_FALCON_MODULES) if is_falcon else ["epcc-setup-env", "cray-python", "orca/6.0.0"],
         venv_activate_path=(settings.REACTION_HUB_SUBMIT_FALCON_VENV_ACTIVATE_PATH if is_falcon else str(submission.get("venv_activate_path") or settings.REACTION_HUB_SUBMIT_DEFAULT_VENV_ACTIVATE_PATH)),
@@ -2276,7 +2987,7 @@ def _submit_dft_optimisation(
         n_iter=1,
         use_tddft_optimisation=False,
         run_mode="single_optimisation",
-        single_constraints_config={},
+        single_constraints_config=single_constraints,
         fmax=fmax,
         active_learning_optimizer=active_learning_optimizer,
         slurm_preset="falcon_htc" if is_falcon else "custom",
@@ -2771,8 +3482,11 @@ def _submit_full_ct_workup_run(source_run_id: int) -> dict:
             or WorkflowDefinition.objects.filter(name__icontains="TDDFT Active Learning").first()
             or workflow
         )
+    import uuid
     source_structure_meta = dict((source.metadata or {}).get("structure") or {})
     run_name = f"{source.run_name[:120]}_full_ct_{source.pk}"
+    if WorkflowRun.objects.filter(run_name=run_name).exists():
+        run_name = f"{run_name}_{uuid.uuid4().hex[:6]}"
     try:
         from .submission import _default_ssh_client_factory, _q
         expanded_root = str(remote_runs_root).replace("{username}", hpc_system.username).replace("$USER", hpc_system.username)
@@ -2787,6 +3501,7 @@ def _submit_full_ct_workup_run(source_run_id: int) -> dict:
         settings_profile=source.settings_profile,
         run_name=run_name,
         structure_xyz=structure_xyz,
+        wait_for_queue_capacity=not _is_active_async_celery_task(),
         remote_runs_root=remote_runs_root,
         scratch_base=scratch_base,
         account=account,
@@ -2996,11 +3711,7 @@ def restart_cancelled_job_task(job_id: int, *, requested_by: str = "", next_url:
         next_url=next_url,
     )
     response = _job_restart_cancelled_sync_response(request, int(job_id))
-    return {
-        "ok": int(response.status_code) < 400,
-        "status_code": int(response.status_code),
-        "messages": _message_payload(request),
-    }
+    return _task_response_payload(request, response)
 
 
 @shared_task(bind=True, acks_late=True, reject_on_worker_lost=True, max_retries=None)
@@ -3338,11 +4049,7 @@ def resubmit_failed_job_task(
         raise self.retry(countdown=retry_countdown, max_retries=None)
     except Exception as exc:
         raise self.retry(exc=exc, countdown=retry_countdown, max_retries=None)
-    return {
-        "ok": int(response.status_code) < 400,
-        "status_code": int(response.status_code),
-        "messages": _message_payload(request),
-    }
+    return _task_response_payload(request, response)
 
 
 @shared_task
@@ -3355,11 +4062,7 @@ def resubmit_smooth_job_task(job_id: int, *, requested_by: str = "", next_url: s
         next_url=next_url,
     )
     response = _job_resubmit_smooth_sync_response(request, int(job_id))
-    return {
-        "ok": int(response.status_code) < 400,
-        "status_code": int(response.status_code),
-        "messages": _message_payload(request),
-    }
+    return _task_response_payload(request, response)
 
 
 @shared_task
@@ -3372,10 +4075,148 @@ def resubmit_replot_job_task(job_id: int, *, requested_by: str = "", next_url: s
         next_url=next_url,
     )
     response = _job_resubmit_replot_sync_response(request, int(job_id))
+    return _task_response_payload(request, response)
+
+
+def _submit_nto_parentage_run(
+    source_run_id: int,
+    pristine_run_id: int | None = None,
+    pristine_mo_run_id: int | None = None,
+    include_mo_overlap: bool = False,
+    complex_states: list[int] | None = None,
+    reference_states: dict[str, list[int]] | None = None,
+    wavelength_window_nm: list[float] | None = None,
+    energy_buffer_ev: float = 0.25,
+    max_pairs: int = 3,
+    target_coverage: float = 0.80,
+    min_pair_weight: float | None = None,
+    direction: str = "complex_to_cluster",
+    min_cluster_f: float = 0.20,
+    min_complex_ct_pct: float = 5.0,
+    grid_quality: int = 2,
+    density_workers: int = 4,
+    include_mo_roots: bool = True,
+    keep_cubes: bool = False,
+    walltime: str = "00:20:00",
+    hpc_name: str = "CIRRUS",
+    reservation: str = "",
+    qos: str = "short",
+    partition: str = "standard",
+    tasks_per_node: int = 72,
+) -> dict:
+    from django.conf import settings
+    from django.utils import timezone
+    from workflows.models import WorkflowRun
+
+    from .models import HPCSystem
+    from .submission import submit_slurm_workflow_run
+
+    def _resolve_orca_tddft_subdir(run_obj: WorkflowRun) -> str:
+        from pathlib import PurePosixPath
+
+        arts = list(run_obj.artifacts.values("path", "metadata"))
+        for suffix in ("DFT/final_tddft_spectrum/orca.out", "TDDFT/scan_iter_0/orca.out", "DFT/opt_iter_1/orca.out", "orca.out"):
+            for row in arts:
+                rpath = str((row.get("metadata") or {}).get("remote_path") or "")
+                if rpath.endswith(suffix) and (suffix != "orca.out" or "cluster_tddft" not in rpath):
+                    return str(PurePosixPath(rpath).parent)
+        job = run_obj.jobs.filter(status="completed").order_by("-completed_at", "-pk").first()
+        base = _resolve_density_source_directory(run_obj, ct_job=job, source=run_obj)
+        if not base:
+            raise ValueError(f"Could not resolve working directory for WorkflowRun {run_obj.pk}")
+        paths = [str(row.get("path") or "") for row in arts]
+        if any("final_tddft_spectrum/orca.out" in p for p in paths):
+            return base if base.endswith("final_tddft_spectrum") else f"{base.rstrip('/')}/DFT/final_tddft_spectrum"
+        if any("TDDFT/scan_iter_0/orca.out" in p for p in paths) or (
+            ((run_obj.metadata or {}).get("structure") or {}).get("purpose") == "targeted_tddft_optimisation"
+        ):
+            return f"{base.rstrip('/')}/TDDFT/scan_iter_0"
+        return base
+
+    source = WorkflowRun.objects.select_related("workflow", "settings_profile").get(pk=source_run_id)
+    complex_dir = _resolve_orca_tddft_subdir(source)
+    reference_dirs: dict[str, str] = {}
+    if any("cluster_tddft/orca.out" in str(p) for p in source.artifacts.values_list("path", flat=True)):
+        reference_dirs["frozen_cluster"] = f"{complex_dir.rstrip('/')}/cluster_tddft"
+    if pristine_run_id is not None:
+        pristine_run = WorkflowRun.objects.get(pk=int(pristine_run_id))
+        reference_dirs["pristine_cluster"] = _resolve_orca_tddft_subdir(pristine_run)
+    pristine_mo_dir = None
+    if pristine_mo_run_id is not None:
+        pristine_mo_run = WorkflowRun.objects.get(pk=int(pristine_mo_run_id))
+        pristine_mo_dir = _resolve_orca_tddft_subdir(pristine_mo_run)
+    if not reference_dirs:
+        raise ValueError(f"Run {source_run_id} has no cluster_tddft/orca.out and no pristine_run_id provided")
+
+    hpc_system = HPCSystem.objects.get(name__iexact=str(hpc_name or "CIRRUS").strip(), is_active=True)
+    is_falcon = hpc_system.name.upper() == "FALCON"
+    ct_config = {
+        "source_run_id": source.pk,
+        "source_run_uid": str(source.run_uid),
+        "source_run_name": source.run_name,
+        "source_working_directory": complex_dir,
+        "density_analysis_only": True,
+        "density_analysis": {
+            "nto_parentage": {
+                "complex_dir": complex_dir,
+                "reference_dirs": reference_dirs,
+                "complex_states": [int(s) for s in complex_states] if complex_states else None,
+                "reference_states": reference_states,
+                "wavelength_window_nm": list(wavelength_window_nm or [460.0, 570.0]),
+                "energy_buffer_ev": float(energy_buffer_ev),
+                "max_pairs": int(max_pairs),
+                "target_coverage": float(target_coverage),
+                "min_pair_weight": None if min_pair_weight is None else float(min_pair_weight),
+                "direction": str(direction or "complex_to_cluster").strip(),
+                "min_cluster_f": float(min_cluster_f),
+                "min_complex_ct_pct": float(min_complex_ct_pct),
+                "grid_quality": int(grid_quality),
+                "workers": int(density_workers),
+                "include_mo_roots": bool(include_mo_roots),
+                "include_mo_overlap": bool(include_mo_overlap),
+                "pristine_mo_dir": pristine_mo_dir,
+                "keep_cubes": bool(keep_cubes),
+            }
+        },
+    }
+    res_name = str(reservation or "").strip()
+    eff_qos = "" if is_falcon else str(qos or ("reservation" if res_name else "short")).strip()
+    result = submit_slurm_workflow_run(
+        workflow=source.workflow,
+        hpc_system=hpc_system,
+        settings_profile=source.settings_profile,
+        run_name=f"{source.run_name[:50]}_nto_parentage_{timezone.now().strftime('%Y%m%d_%H%M%S')}",
+        structure_xyz=_final_structure_xyz(source),
+        remote_runs_root=f"{str(settings.REACTION_HUB_SUBMIT_FALCON_SCRATCH_BASE).rstrip('/')}/reaction_hub_runs" if is_falcon else str(settings.REACTION_HUB_SUBMIT_CIRRUS_REMOTE_RUNS_ROOT),
+        scratch_base=str(settings.REACTION_HUB_SUBMIT_FALCON_SCRATCH_BASE) if is_falcon else str(settings.REACTION_HUB_SUBMIT_CIRRUS_SCRATCH_BASE),
+        account=str(settings.REACTION_HUB_SUBMIT_FALCON_DEFAULT_ACCOUNT) if is_falcon else "SLURM_ACCOUNT",
+        partition=str(partition or ("htc_genoa" if is_falcon else "standard")).strip(),
+        qos=eff_qos,
+        reservation=res_name,
+        walltime=str(walltime or "00:20:00"),
+        nodes=1,
+        tasks_per_node=int(tasks_per_node or (48 if is_falcon else 72)),
+        cpus_per_task=1,
+        module_loads=list(settings.REACTION_HUB_SUBMIT_FALCON_MODULES if is_falcon else (settings.REACTION_HUB_SUBMIT_CIRRUS_MODULES or ["orca/6.1.1"])),
+        venv_activate_path=settings.REACTION_HUB_SUBMIT_FALCON_VENV_ACTIVATE_PATH if is_falcon else settings.REACTION_HUB_SUBMIT_CIRRUS_VENV_ACTIVATE_PATH,
+        pythonpath_entries=list(settings.REACTION_HUB_SUBMIT_FALCON_PYTHONPATH if is_falcon else settings.REACTION_HUB_SUBMIT_CIRRUS_PYTHONPATH),
+        spin_multiplicity=(source.metadata or {}).get("submission", {}).get("spin_multiplicity"),
+        system_charge=int(source.system_charge or 0),
+        n_iter=1,
+        use_tddft_optimisation=False,
+        run_mode="charge_transfer",
+        charge_transfer_config=ct_config,
+        slurm_preset="falcon_htc" if is_falcon else "custom",
+        submitted_by="nto-parentage",
+        structure_metadata={"source_run_id": source.pk, "pristine_run_id": pristine_run_id, "purpose": "nto_parentage"},
+    )
     return {
-        "ok": int(response.status_code) < 400,
-        "status_code": int(response.status_code),
-        "messages": _message_payload(request),
+        "operation": "nto_parentage",
+        "source_run_id": source.pk,
+        "pristine_run_id": pristine_run_id,
+        "workflow_run_id": result.workflow_run_id,
+        "job_record_id": result.job_record_id,
+        "scheduler_job_id": result.scheduler_job_id,
     }
 
 
@@ -3497,7 +4338,8 @@ def _submit_mep_state_tracking_run(
         reservation=str("" if (not reservation or str(reservation).strip().lower() in ("", "none", "off", "standard")) else reservation).strip(),
         walltime=str(walltime or "04:00:00"),
         nodes=1,
-        tasks_per_node=48 if is_falcon else 128,
+        tasks_per_node=int(tasks_per_node) if tasks_per_node is not None else (48 if is_falcon else (72 if target_hpc.upper() == "CIRRUS" else 128)),
+        workflow_tasks_per_node=int(workflow_tasks_per_node) if workflow_tasks_per_node is not None else None,
         cpus_per_task=1,
         module_loads=list(settings.REACTION_HUB_SUBMIT_FALCON_MODULES) if is_falcon else ["epcc-setup-env", "cray-python", "orca/6.0.0"],
         venv_activate_path=settings.REACTION_HUB_SUBMIT_FALCON_VENV_ACTIVATE_PATH if is_falcon else settings.REACTION_HUB_SUBMIT_DEFAULT_VENV_ACTIVATE_PATH,
@@ -3869,7 +4711,8 @@ def _submit_ts_vibrations_gradient_run(
         reservation=str(reservation or (getattr(settings, "REACTION_HUB_ACTIVE_RESERVATIONS", [{}])[0].get("name", "") if not is_falcon else "")).strip(),
         walltime=str(walltime or "02:00:00"),
         nodes=1,
-        tasks_per_node=48 if is_falcon else 128,
+        tasks_per_node=int(tasks_per_node) if tasks_per_node is not None else (48 if is_falcon else (72 if target_hpc.upper() == "CIRRUS" else 128)),
+        workflow_tasks_per_node=int(workflow_tasks_per_node) if workflow_tasks_per_node is not None else None,
         cpus_per_task=1,
         module_loads=list(settings.REACTION_HUB_SUBMIT_FALCON_MODULES) if is_falcon else ["epcc-setup-env", "cray-python", "orca/6.0.0"],
         venv_activate_path=settings.REACTION_HUB_SUBMIT_FALCON_VENV_ACTIVATE_PATH if is_falcon else settings.REACTION_HUB_SUBMIT_DEFAULT_VENV_ACTIVATE_PATH,

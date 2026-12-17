@@ -292,7 +292,7 @@ lineage so ingestion can associate results with the recorded workflow. Use the
 - Manual ingest scan:
 
 ```bash
-python manage.py ingest_workflow_outputs --workflow-root /work/PROJECT/GROUP/$USER/cplas_runs
+python manage.py ingest_workflow_outputs --workflow-root /work/<project>/$USER/reaction_hub_runs
 ```
 
 - Manual scheduler sync:
@@ -513,7 +513,7 @@ Current scheduler sync implementation uses Slurm commands (`squeue`, `sacct`) vi
     - Repo: `https://github.com/tschoonj/GTK-for-Windows-Runtime-Environment-Installer`
     - Direct installer: `https://github.com/tschoonj/GTK-for-Windows-Runtime-Environment-Installer/releases/download/2021-01-30/gtk2-runtime-2.24.33-2021-01-30-ts-win64.exe`
   - Then run:
-    - `powershell -NoProfile -ExecutionPolicy Bypass -File "<repo>\\reaction_hub\\scripts\\configure_venv_gtk.ps1" -VenvPath "<repo>\\.venv" -GtkRoot "C:\\Program Files\\GTK2-Runtime Win64"`
+    - `powershell -NoProfile -ExecutionPolicy Bypass -File "<repo>\\utilities\\platforms\\windows_rendering\\configure_venv_gtk.ps1" -VenvPath "<repo>\\.venv" -GtkRoot "C:\\Program Files\\GTK2-Runtime Win64"`
   - Open a new shell and reactivate `.venv`.
   - Verify:
     - `python -c "import ctypes; ctypes.CDLL('libcairo-2.dll'); print('cairo-ok')"`

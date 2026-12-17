@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import base64
-from datetime import timezone as dt_timezone
+import contextvars
+from datetime import timedelta, timezone as dt_timezone
 import hashlib
 import json
 import math
@@ -44,6 +45,10 @@ from .spectral import spectrum_curve_from_csv, update_spectral_dataset, write_ct
 
 _REACTION_HUB_SUMMARY_FILENAME = "reaction_hub_summary.json"
 _SCAN_ENDPOINTS_DB_FILENAME = "scan_endpoints.db"
+_DEFER_CT_PLOT_RENDER: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_DEFER_CT_PLOT_RENDER",
+    default=False,
+)
 _HARTREE_TO_EV = 27.211386245988
 _BOHR_TO_ANGSTROM = 0.529177210903
 _GRADIENT_TO_FORCE_EV_A = _HARTREE_TO_EV / _BOHR_TO_ANGSTROM
@@ -691,7 +696,7 @@ def _parse_orca_output_details_from_text(text: str) -> dict[str, Any]:
 
 def _parse_json_payload(raw_text: str) -> dict[str, Any] | None:
     try:
-        payload = json.loads(raw_text)
+        payload = json.loads(raw_text, parse_constant=lambda _val: None)
         if isinstance(payload, dict):
             return payload
     except Exception:
@@ -702,7 +707,7 @@ def _parse_json_payload(raw_text: str) -> dict[str, Any] | None:
     if start < 0 or end <= start:
         return None
     try:
-        payload = json.loads(raw_text[start : end + 1])
+        payload = json.loads(raw_text[start : end + 1], parse_constant=lambda _val: None)
     except Exception:
         return None
     if isinstance(payload, dict):
@@ -1334,34 +1339,55 @@ def _upsert_latest_evaluated_traj_fmax_property(run: WorkflowRun) -> None:
         return
     source_artifact, traj_path = selected
 
-    try:
-        frames = ase_read(str(traj_path), index=":")
-    except Exception:
-        ComputedProperty.objects.filter(
-            workflow_run=run,
-            name=property_name,
-            unit=property_unit,
-        ).delete()
-        return
-    if not isinstance(frames, (list, tuple)):
-        frames = [frames]
-    if not frames:
-        ComputedProperty.objects.filter(
-            workflow_run=run,
-            name=property_name,
-            unit=property_unit,
-        ).delete()
-        return
-
     selected_index: int | None = None
     selected_fmax: float | None = None
-    for idx in range(len(frames) - 1, -1, -1):
-        candidate_fmax = _safe_atoms_fmax_for_ingest(frames[idx])
-        if candidate_fmax is None:
-            continue
-        selected_index = idx
-        selected_fmax = float(candidate_fmax)
-        break
+    frame_count = 0
+    if traj_path.suffix.lower() == ".traj":
+        try:
+            from ase.io.trajectory import Trajectory
+
+            with Trajectory(str(traj_path), "r") as traj:
+                frame_count = len(traj)
+                for idx in range(frame_count - 1, -1, -1):
+                    candidate_fmax = _safe_atoms_fmax_for_ingest(traj[idx])
+                    if candidate_fmax is None:
+                        continue
+                    selected_index = idx
+                    selected_fmax = float(candidate_fmax)
+                    break
+        except Exception:
+            frame_count = 0
+            selected_index = None
+            selected_fmax = None
+
+    if frame_count == 0:
+        try:
+            frames = ase_read(str(traj_path), index=":")
+        except Exception:
+            ComputedProperty.objects.filter(
+                workflow_run=run,
+                name=property_name,
+                unit=property_unit,
+            ).delete()
+            return
+        if not isinstance(frames, (list, tuple)):
+            frames = [frames]
+        frame_count = len(frames)
+        if not frame_count:
+            ComputedProperty.objects.filter(
+                workflow_run=run,
+                name=property_name,
+                unit=property_unit,
+            ).delete()
+            return
+
+        for idx in range(frame_count - 1, -1, -1):
+            candidate_fmax = _safe_atoms_fmax_for_ingest(frames[idx])
+            if candidate_fmax is None:
+                continue
+            selected_index = idx
+            selected_fmax = float(candidate_fmax)
+            break
 
     if selected_index is None or selected_fmax is None:
         ComputedProperty.objects.filter(
@@ -1380,10 +1406,10 @@ def _upsert_latest_evaluated_traj_fmax_property(run: WorkflowRun) -> None:
         metadata={
             "source": "evaluated_traj",
             "trajectory_frame_index": int(selected_index),
-            "trajectory_frame_count": int(len(frames)),
+            "trajectory_frame_count": int(frame_count),
             "trajectory_frame_selection": (
                 "latest_frame"
-                if int(selected_index) == int(len(frames) - 1)
+                if int(selected_index) == int(frame_count) - 1
                 else "latest_frame_with_forces"
             ),
             "trajectory_path": normalize_run_path(str(source_artifact.path or "")),
@@ -2028,6 +2054,7 @@ def _ingest_summary_payload(
     run: WorkflowRun,
     summary: dict[str, Any],
     source_artifact: Artifact | None = None,
+    render_ct_plots: bool = True,
 ) -> None:
     final = _summary_final_payload(summary)
 
@@ -2317,10 +2344,11 @@ def _ingest_summary_payload(
                     "warnings": list(charge_transfer.get("warnings") or []),
                 },
             )
-            try:
-                write_ct_plot_artifacts(spectral_run)
-            except Exception as exc:
-                print(f"Warning: Failed to generate retained CT plots for {spectral_run.run_name}: {exc}")
+            if render_ct_plots and not _DEFER_CT_PLOT_RENDER.get():
+                try:
+                    write_ct_plot_artifacts(spectral_run)
+                except Exception as exc:
+                    print(f"Warning: Failed to generate retained CT plots for {spectral_run.run_name}: {exc}")
         if spectral_run.pk != run.pk:
             source_metadata = dict(spectral_run.metadata or {})
             source_tags = source_metadata.get("tags") or []
@@ -2800,26 +2828,98 @@ def _read_remote_file_bytes(client: object, remote_path: str) -> bytes | None:
         return None
 
 
-def _download_remote_evaluated_traj_artifacts(
+def _existing_artifact_local_cache(
     run: WorkflowRun,
-    run_dir_text: str,
-    client: object,
+    stored_path: str,
     *,
-    download_missing_only: bool = False,
-    fallback_source_scheduler_job_id: str = "",
-    retain_latest_only: bool = False,
-) -> int:
-    if not hasattr(client, "exec_checked"):
-        return 0
-
-    remote_paths = _find_remote_files_by_path_pattern(
-        client,
-        run_dir_text,
-        "*/active_learning/evaluated.traj",
-        newest_first=retain_latest_only,
+    existing_artifact: Artifact | None = None,
+) -> tuple[Path, bool, dict[str, Any]]:
+    local_cache_path = _remote_cache_target_path(run, stored_path)
+    if existing_artifact is None:
+        existing_artifact = (
+            Artifact.objects.filter(workflow_run=run, path=stored_path).only("metadata").first()
+        )
+    existing_metadata = (
+        existing_artifact.metadata
+        if existing_artifact is not None and isinstance(existing_artifact.metadata, dict)
+        else {}
     )
+    existing_cache_path_text = str(existing_metadata.get("local_cache_path") or "").strip()
+    has_existing_local_copy = False
+    if existing_cache_path_text:
+        existing_cache_path = Path(existing_cache_path_text)
+        has_existing_local_copy = existing_cache_path.is_file()
+        if has_existing_local_copy:
+            local_cache_path = existing_cache_path
+    if not has_existing_local_copy and local_cache_path.is_file():
+        has_existing_local_copy = True
+    return local_cache_path, has_existing_local_copy, existing_metadata
+
+
+def _should_skip_remote_download(
+    *,
+    download_missing_only: bool,
+    has_local_copy: bool,
+    existing_metadata: dict[str, Any],
+    remote_stat: tuple[float | None, int | None] | None,
+) -> bool:
+    if not has_local_copy:
+        return False
+    if download_missing_only:
+        return True
+    if remote_stat is None:
+        return False
+    remote_mtime, remote_size = remote_stat
+    if remote_mtime is None or remote_size is None:
+        return False
+    prev_mtime = _parse_optional_float(existing_metadata.get("remote_mtime"))
+    prev_size = _parse_optional_int(existing_metadata.get("remote_size"))
+    if prev_mtime is None or prev_size is None:
+        return False
+    return abs(prev_mtime - float(remote_mtime)) < 1e-3 and prev_size == int(remote_size)
+
+
+def _attach_remote_stat_metadata(
+    metadata: dict[str, Any],
+    remote_stat: tuple[float | None, int | None] | None,
+) -> None:
+    if remote_stat is None:
+        return
+    remote_mtime, remote_size = remote_stat
+    if remote_mtime is not None:
+        metadata["remote_mtime"] = float(remote_mtime)
+    if remote_size is not None:
+        metadata["remote_size"] = int(remote_size)
+
+
+def _fetch_remote_bytes_with_cache(
+    client: object,
+    remote_path: str,
+    *,
+    prefetched_bytes: dict[str, bytes] | None = None,
+    batch_attempted_paths: set[str] | None = None,
+) -> bytes | None:
+    normalized = normalize_run_path(remote_path)
+    if prefetched_bytes is not None:
+        if remote_path in prefetched_bytes:
+            return prefetched_bytes[remote_path]
+        if normalized in prefetched_bytes:
+            return prefetched_bytes[normalized]
+        if batch_attempted_paths is not None and (
+            remote_path in batch_attempted_paths or normalized in batch_attempted_paths
+        ):
+            return None
+    return _read_remote_file_bytes(client, remote_path)
+
+
+def _select_evaluated_traj_remote_paths(
+    run_dir_text: str,
+    remote_paths: list[str],
+    *,
+    retain_latest_only: bool,
+) -> tuple[list[str], bool]:
     if not remote_paths:
-        return 0
+        return [], retain_latest_only
     if not retain_latest_only and len(remote_paths) > 1:
         effective_suffixes = {
             _evaluated_traj_effective_suffix(run_dir_text, remote_path)
@@ -2834,7 +2934,7 @@ def _download_remote_evaluated_traj_artifacts(
 
     if retain_latest_only and len(remote_paths) > 1:
         indexed_paths = list(enumerate(remote_paths))
-        selected_idx, selected_path = min(
+        _selected_idx, selected_path = min(
             indexed_paths,
             key=lambda row: (
                 *_single_optimisation_path_penalty(run_dir_text, row[1]),
@@ -2842,8 +2942,64 @@ def _download_remote_evaluated_traj_artifacts(
                 normalize_run_path(row[1]),
             ),
         )
-        del selected_idx
         remote_paths = [selected_path]
+    return remote_paths, retain_latest_only
+
+
+def _rank_scan_endpoints_remote_paths(
+    remote_paths: list[str],
+    *,
+    run_dir_text: str,
+    fallback_source_scheduler_job_id: str = "",
+) -> list[str]:
+    if len(remote_paths) <= 1:
+        return list(remote_paths)
+    indexed = list(enumerate(remote_paths))
+    indexed.sort(
+        key=lambda row: _scan_endpoints_profile_selection_score(
+            run_dir_text=run_dir_text,
+            remote_path=normalize_run_path(row[1]),
+            point_count=0,
+            expected_source_scheduler_job_id=fallback_source_scheduler_job_id,
+            order_index=row[0],
+        ),
+        reverse=True,
+    )
+    return [row[1] for row in indexed]
+
+
+def _download_remote_evaluated_traj_artifacts(
+    run: WorkflowRun,
+    run_dir_text: str,
+    client: object,
+    *,
+    download_missing_only: bool = False,
+    fallback_source_scheduler_job_id: str = "",
+    retain_latest_only: bool = False,
+    prefetched_remote_paths: list[str] | None = None,
+    remote_file_stats: dict[str, tuple[float | None, int | None]] | None = None,
+    prefetched_bytes: dict[str, bytes] | None = None,
+    batch_attempted_paths: set[str] | None = None,
+    fetched_in_call: set[str] | None = None,
+) -> int:
+    if prefetched_remote_paths is not None:
+        remote_paths = list(prefetched_remote_paths)
+    else:
+        if not hasattr(client, "exec_checked"):
+            return 0
+        remote_paths = _find_remote_files_by_path_pattern(
+            client,
+            run_dir_text,
+            "*/active_learning/evaluated.traj",
+            newest_first=retain_latest_only,
+        )
+    remote_paths, retain_latest_only = _select_evaluated_traj_remote_paths(
+        run_dir_text,
+        remote_paths,
+        retain_latest_only=retain_latest_only,
+    )
+    if not remote_paths:
+        return 0
 
     semantic_index: dict[tuple[str, str, str], Artifact] = {}
     for existing_artifact in Artifact.objects.filter(workflow_run=run).select_related("job").order_by("pk"):
@@ -2863,6 +3019,7 @@ def _download_remote_evaluated_traj_artifacts(
     seen_semantic_keys: set[tuple[str, str, str]] = set()
     kept_artifact: Artifact | None = None
     kept_source_scheduler_job_id = ""
+    stats_map = remote_file_stats or {}
     for remote_path in remote_paths:
         rel_path = normalize_run_path(_relative_artifact_path(run_dir_text, remote_path))
         remote_path_normalized = normalize_run_path(remote_path)
@@ -2873,6 +3030,8 @@ def _download_remote_evaluated_traj_artifacts(
             "remote_path": remote_path_normalized,
             "ingestion_path": remote_path_normalized,
         }
+        remote_stat = stats_map.get(remote_path_normalized)
+        _attach_remote_stat_metadata(metadata, remote_stat)
         source_scheduler_job_id = _source_scheduler_job_id_from_metadata(
             metadata,
             path_hint=rel_path,
@@ -2888,18 +3047,29 @@ def _download_remote_evaluated_traj_artifacts(
         )
         if semantic_key is not None and semantic_key in seen_semantic_keys:
             continue
+        existing_art = semantic_index.get(semantic_key) if semantic_key is not None else None
         upsert_path = rel_path
-        if semantic_key is not None and semantic_key in semantic_index:
-            upsert_path = normalize_run_path(str(semantic_index[semantic_key].path or rel_path))
+        if existing_art is not None:
+            upsert_path = normalize_run_path(str(existing_art.path or rel_path))
 
-        local_cache_path = _remote_cache_target_path(run, rel_path)
-        has_local_copy = (
-            download_missing_only
-            and local_cache_path.exists()
-            and local_cache_path.is_file()
+        local_cache_path, has_local_copy, existing_meta = _existing_artifact_local_cache(
+            run, rel_path, existing_artifact=existing_art
         )
-        if not has_local_copy:
-            traj_bytes = _read_remote_file_bytes(client, remote_path)
+        skip_download = (
+            fetched_in_call is not None and remote_path_normalized in fetched_in_call and has_local_copy
+        ) or _should_skip_remote_download(
+            download_missing_only=download_missing_only,
+            has_local_copy=has_local_copy,
+            existing_metadata=existing_meta,
+            remote_stat=remote_stat,
+        )
+        if not skip_download:
+            traj_bytes = _fetch_remote_bytes_with_cache(
+                client,
+                remote_path,
+                prefetched_bytes=prefetched_bytes,
+                batch_attempted_paths=batch_attempted_paths,
+            )
             if traj_bytes is None:
                 continue
             try:
@@ -2907,6 +3077,8 @@ def _download_remote_evaluated_traj_artifacts(
                 local_cache_path.write_bytes(traj_bytes)
             except Exception:
                 continue
+            if fetched_in_call is not None:
+                fetched_in_call.add(remote_path_normalized)
 
         metadata["local_cache_path"] = str(local_cache_path)
         artifact, _ = Artifact.objects.update_or_create(
@@ -2952,18 +3124,31 @@ def _download_remote_scan_endpoints_db_artifacts(
     *,
     download_missing_only: bool = False,
     fallback_source_scheduler_job_id: str = "",
+    prefetched_scan_rows: list[tuple[float | None, str]] | None = None,
+    remote_file_stats: dict[str, tuple[float | None, int | None]] | None = None,
+    prefetched_bytes: dict[str, bytes] | None = None,
+    batch_attempted_paths: set[str] | None = None,
+    fetched_in_call: set[str] | None = None,
 ) -> int:
-    if not hasattr(client, "exec_checked"):
-        return 0
-
-    remote_paths = _find_remote_files_by_path_pattern(
-        client,
-        run_dir_text,
-        "*/scan_endpoints.db",
-        newest_first=True,
-    )
+    if prefetched_scan_rows is not None:
+        remote_paths = [path for _mt, path in prefetched_scan_rows]
+    else:
+        if not hasattr(client, "exec_checked"):
+            return 0
+        remote_paths = _find_remote_files_by_path_pattern(
+            client,
+            run_dir_text,
+            "*/scan_endpoints.db",
+            newest_first=True,
+        )
     if not remote_paths:
         return 0
+
+    ranked_paths = _rank_scan_endpoints_remote_paths(
+        remote_paths,
+        run_dir_text=run_dir_text,
+        fallback_source_scheduler_job_id=fallback_source_scheduler_job_id,
+    )
 
     available_count = 0
     best_profile: dict[str, Any] | None = None
@@ -2971,8 +3156,13 @@ def _download_remote_scan_endpoints_db_artifacts(
     best_profile_score: tuple[int, int, int, int, int, int, str] | None = None
     keep_artifact: Artifact | None = None
     keep_score: tuple[int, int, int, int, int, int, str] | None = None
+    stats_map = remote_file_stats or {}
+    existing_by_path = {
+        normalize_run_path(str(art.path or "")): art
+        for art in Artifact.objects.filter(workflow_run=run, kind=ArtifactKind.DATABASE).only("id", "path", "metadata")
+    }
 
-    for order_index, remote_path in enumerate(remote_paths):
+    for order_index, remote_path in enumerate(ranked_paths):
         rel_path = normalize_run_path(_relative_artifact_path(run_dir_text, remote_path))
         remote_path_normalized = normalize_run_path(remote_path)
         metadata: dict[str, Any] = {
@@ -2981,6 +3171,8 @@ def _download_remote_scan_endpoints_db_artifacts(
             "remote_path": remote_path_normalized,
             "ingestion_path": remote_path_normalized,
         }
+        remote_stat = stats_map.get(remote_path_normalized)
+        _attach_remote_stat_metadata(metadata, remote_stat)
         source_scheduler_job_id = _source_scheduler_job_id_from_metadata(
             metadata,
             path_hint=rel_path,
@@ -2989,14 +3181,25 @@ def _download_remote_scan_endpoints_db_artifacts(
         if source_scheduler_job_id:
             metadata["source_scheduler_job_id"] = source_scheduler_job_id
 
-        local_cache_path = _remote_cache_target_path(run, rel_path)
-        has_local_copy = (
-            download_missing_only
-            and local_cache_path.exists()
-            and local_cache_path.is_file()
+        existing_art = existing_by_path.get(rel_path)
+        local_cache_path, has_local_copy, existing_meta = _existing_artifact_local_cache(
+            run, rel_path, existing_artifact=existing_art
         )
-        if not has_local_copy:
-            db_bytes = _read_remote_file_bytes(client, remote_path)
+        skip_download = (
+            fetched_in_call is not None and remote_path_normalized in fetched_in_call and has_local_copy
+        ) or _should_skip_remote_download(
+            download_missing_only=download_missing_only,
+            has_local_copy=has_local_copy,
+            existing_metadata=existing_meta,
+            remote_stat=remote_stat,
+        )
+        if not skip_download:
+            db_bytes = _fetch_remote_bytes_with_cache(
+                client,
+                remote_path,
+                prefetched_bytes=prefetched_bytes,
+                batch_attempted_paths=batch_attempted_paths,
+            )
             if db_bytes is None:
                 continue
             try:
@@ -3004,6 +3207,8 @@ def _download_remote_scan_endpoints_db_artifacts(
                 local_cache_path.write_bytes(db_bytes)
             except Exception:
                 continue
+            if fetched_in_call is not None:
+                fetched_in_call.add(remote_path_normalized)
 
         db_artifact, _ = Artifact.objects.update_or_create(
             workflow_run=run,
@@ -3018,7 +3223,7 @@ def _download_remote_scan_endpoints_db_artifacts(
 
         point_count = 0
         profile: dict[str, Any] | None = None
-        if not local_cache_path.exists() or not local_cache_path.is_file():
+        if not local_cache_path.is_file():
             profile = None
         else:
             profile = _parse_scan_profile_from_db(local_cache_path)
@@ -3041,6 +3246,9 @@ def _download_remote_scan_endpoints_db_artifacts(
             best_profile = profile
             best_profile_artifact = db_artifact
             best_profile_score = score
+        # Ranked highest-priority candidate yielded a valid profile; skip backup DB downloads.
+        if point_count > 0:
+            break
 
     if best_profile is not None:
         _store_scan_profile(
@@ -3073,37 +3281,52 @@ def _download_remote_scan_plot_artifacts(
     *,
     download_missing_only: bool = False,
     fallback_source_scheduler_job_id: str = "",
+    prefetched_remote_paths: list[str] | None = None,
+    remote_file_stats: dict[str, tuple[float | None, int | None]] | None = None,
+    prefetched_bytes: dict[str, bytes] | None = None,
+    batch_attempted_paths: set[str] | None = None,
+    fetched_in_call: set[str] | None = None,
 ) -> int:
-    if not hasattr(client, "exec_checked"):
-        return 0
-
-    remote_paths: list[str] = []
-    for ext in ("png", "jpg", "jpeg", "svg"):
-        for pattern in (
-            f"*/scan_plots/*.{ext}",
-            f"*/final_tddft_spectrum/*.{ext}",
-        ):
-            remote_paths.extend(
-                _find_remote_files_by_path_pattern(
-                    client,
-                    run_dir_text,
-                    pattern,
-                    newest_first=True,
+    if prefetched_remote_paths is not None:
+        remote_paths = list(prefetched_remote_paths)
+    else:
+        if not hasattr(client, "exec_checked"):
+            return 0
+        remote_paths = []
+        for ext in ("png", "jpg", "jpeg", "svg"):
+            for pattern in (
+                f"*/scan_plots/*.{ext}",
+                f"*/final_tddft_spectrum/*.{ext}",
+            ):
+                remote_paths.extend(
+                    _find_remote_files_by_path_pattern(
+                        client,
+                        run_dir_text,
+                        pattern,
+                        newest_first=True,
+                    )
                 )
+        remote_paths.extend(
+            _find_remote_files_by_path_pattern(
+                client,
+                run_dir_text,
+                "*/final_tddft_spectrum/*.csv",
+                newest_first=True,
             )
-    remote_paths.extend(
-        _find_remote_files_by_path_pattern(
-            client,
-            run_dir_text,
-            "*/final_tddft_spectrum/*.csv",
-            newest_first=True,
         )
-    )
     if not remote_paths:
         return 0
 
     available_count = 0
     seen: set[str] = set()
+    stats_map = remote_file_stats or {}
+    existing_by_path = {
+        normalize_run_path(str(art.path or "")): art
+        for art in Artifact.objects.filter(
+            workflow_run=run,
+            kind__in=[ArtifactKind.IMAGE, ArtifactKind.CSV],
+        ).only("id", "path", "metadata")
+    }
     for remote_path in remote_paths:
         normalized_remote_path = normalize_run_path(remote_path)
         if not normalized_remote_path or normalized_remote_path in seen:
@@ -3117,20 +3340,34 @@ def _download_remote_scan_plot_artifacts(
             continue
 
         rel_path = normalize_run_path(_relative_artifact_path(run_dir_text, normalized_remote_path))
-        local_cache_path = _remote_cache_target_path(run, rel_path)
-        has_local_copy = (
-            download_missing_only
-            and local_cache_path.exists()
-            and local_cache_path.is_file()
+        existing_art = existing_by_path.get(rel_path)
+        local_cache_path, has_local_copy, existing_meta = _existing_artifact_local_cache(
+            run, rel_path, existing_artifact=existing_art
+        )
+        remote_stat = stats_map.get(normalized_remote_path)
+        skip_download = (
+            fetched_in_call is not None and normalized_remote_path in fetched_in_call and has_local_copy
+        ) or _should_skip_remote_download(
+            download_missing_only=download_missing_only,
+            has_local_copy=has_local_copy,
+            existing_metadata=existing_meta,
+            remote_stat=remote_stat,
         )
         image_bytes = None
-        if not has_local_copy:
-            image_bytes = _read_remote_file_bytes(client, normalized_remote_path)
+        if not skip_download:
+            image_bytes = _fetch_remote_bytes_with_cache(
+                client,
+                normalized_remote_path,
+                prefetched_bytes=prefetched_bytes,
+                batch_attempted_paths=batch_attempted_paths,
+            )
             if image_bytes is not None:
                 try:
                     local_cache_path.parent.mkdir(parents=True, exist_ok=True)
                     local_cache_path.write_bytes(image_bytes)
                     has_local_copy = True
+                    if fetched_in_call is not None:
+                        fetched_in_call.add(normalized_remote_path)
                 except Exception:
                     image_bytes = None
 
@@ -3139,6 +3376,7 @@ def _download_remote_scan_plot_artifacts(
             "remote_path": normalized_remote_path,
             "ingestion_path": normalized_remote_path,
         }
+        _attach_remote_stat_metadata(metadata, remote_stat)
         source_scheduler_job_id = str(fallback_source_scheduler_job_id or "").strip()
         if source_scheduler_job_id:
             metadata["source_scheduler_job_id"] = source_scheduler_job_id
@@ -3189,60 +3427,9 @@ def _ingest_remote_summary_for_job(
     run_dir_text = canonical_run_path(run.working_directory)
     ground_state_mulliken_only = _is_ground_state_mulliken_only_run(run)
     retain_latest_evaluated_only = _is_single_optimisation_run(run)
-    skip_evaluated_traj_download = False
-    if _run_mode_for_ingest(run) == "tddft_bond_scan":
-        latest_scan_db_rows = _find_remote_files_by_path_pattern_with_mtime(
-            client,
-            run_dir_text,
-            "*/scan_endpoints.db",
-            newest_first=True,
-        )
-        latest_scan_db_mtime = latest_scan_db_rows[0][0] if latest_scan_db_rows else None
-        submitted_at = job.submitted_at
-        submitted_at_epoch: float | None = None
-        if submitted_at is not None:
-            try:
-                if submitted_at.tzinfo is None:
-                    submitted_at = submitted_at.replace(tzinfo=dt_timezone.utc)
-                submitted_at_epoch = float(submitted_at.timestamp())
-            except Exception:
-                submitted_at_epoch = None
-        skip_evaluated_traj_download = (
-            submitted_at_epoch is not None
-            and latest_scan_db_mtime is not None
-            and float(latest_scan_db_mtime) > float(submitted_at_epoch)
-        )
-
     is_ct_run = _run_mode_for_ingest(run) == "charge_transfer"
-    available_evaluated_count = 0
-    if not ground_state_mulliken_only and not is_ct_run and not skip_evaluated_traj_download:
-        available_evaluated_count = _download_remote_evaluated_traj_artifacts(
-            run,
-            run_dir_text,
-            client,
-            download_missing_only=download_missing_only,
-            fallback_source_scheduler_job_id=str(job.scheduler_job_id or "").strip(),
-            retain_latest_only=retain_latest_evaluated_only,
-        )
-    available_scan_db_count = 0
-    available_scan_plot_count = 0
-    if not ground_state_mulliken_only and not is_ct_run:
-        available_scan_db_count = _download_remote_scan_endpoints_db_artifacts(
-            run,
-            run_dir_text,
-            client,
-            download_missing_only=download_missing_only,
-            fallback_source_scheduler_job_id=str(job.scheduler_job_id or "").strip(),
-        )
-        available_scan_plot_count = _download_remote_scan_plot_artifacts(
-            run,
-            run_dir_text,
-            client,
-            download_missing_only=download_missing_only,
-            fallback_source_scheduler_job_id=str(job.scheduler_job_id or "").strip(),
-        )
-        _retain_spectrum_csv_artifacts(run)
     coadsorbate_screening_run = _is_coadsorbate_screening_run(run)
+    scheduler_job_id_text = str(job.scheduler_job_id or "").strip()
 
     def _allow_local_download_for_remote_summary_image() -> bool:
         # For co-adsorbate screening we keep plots remote-only and only cache the final DB.
@@ -3253,23 +3440,266 @@ def _ingest_remote_summary_for_job(
             return True
         return Path(normalized_remote_path).name.lower() == "coadsorption_final_for_dft.db"
 
-    def _ingest_summary_from_remote_path(remote_summary_path: str, *, require_exists_check: bool) -> bool:
-        if require_exists_check:
+    def _iter_summary_db_paths(raw_value: object) -> list[str]:
+        if isinstance(raw_value, str):
+            value = raw_value.strip()
+            return [value] if value else []
+        if isinstance(raw_value, list):
+            values: list[str] = []
+            for entry in raw_value:
+                if not isinstance(entry, str):
+                    continue
+                value = entry.strip()
+                if value:
+                    values.append(value)
+            return values
+        return []
+
+    def _should_download_declared_artifact(stored_path: str) -> bool:
+        download_cubes = bool(getattr(settings, "REACTION_HUB_INGEST_DOWNLOAD_CUBES", False))
+        retained_suffixes = {
+            ".txt", ".csv", ".json", ".png", ".jpg", ".jpeg", ".svg",
+            ".extxyz", ".xyz", ".pov", ".ini", ".py", ".sh",
+        }
+        if download_cubes:
+            retained_suffixes.update({".cub", ".cube"})
+        skip_download_names = {"log.txt", "orca.out", "orca.molden.input"}
+        path_obj = Path(stored_path)
+        suffix = path_obj.suffix.lower()
+        is_scratch_intermediate = (
+            "step_" in path_obj.parts
+            or any(p.startswith("step_") for p in path_obj.parts)
+            or path_obj.name.endswith(("_config.txt", "_log.txt", ".mwfn"))
+        )
+        return (
+            suffix in retained_suffixes
+            and path_obj.name.lower() not in skip_download_names
+            and not is_scratch_intermediate
+        )
+
+    def _compute_skip_evaluated_traj(scan_db_rows: list[tuple[float | None, str]]) -> bool:
+        latest_scan_db_mtime = scan_db_rows[0][0] if scan_db_rows else None
+        submitted_at = job.submitted_at
+        submitted_at_epoch: float | None = None
+        if submitted_at is not None:
             try:
-                exists = bool(client.file_exists(remote_summary_path))
+                if submitted_at.tzinfo is None:
+                    submitted_at = submitted_at.replace(tzinfo=dt_timezone.utc)
+                submitted_at_epoch = float(submitted_at.timestamp())
             except Exception:
-                return False
-            if not exists:
-                return False
+                submitted_at_epoch = None
+        return (
+            submitted_at_epoch is not None
+            and latest_scan_db_mtime is not None
+            and float(latest_scan_db_mtime) > float(submitted_at_epoch)
+        )
 
-        try:
-            raw_summary = client.read_text(remote_summary_path)
-            payload = _parse_json_payload(raw_summary)
-        except Exception:
-            return False
-        if not isinstance(payload, dict):
-            return False
+    use_batch_remote = hasattr(client, "discover_run_files") and hasattr(client, "read_files_bytes")
+    discovered_data: dict[str, list[tuple[float | None, int | None, str]]] | None = None
+    remote_file_stats: dict[str, tuple[float | None, int | None]] = {}
+    prefetched_bytes: dict[str, bytes] | None = None
+    batch_attempted_paths: set[str] | None = None
+    fetched_in_call: set[str] = set()
+    preloaded_summary: tuple[str, str, dict[str, Any]] | None = None
 
+    if use_batch_remote:
+        summary_candidates = _remote_summary_candidate_paths(
+            run_dir_text,
+            scheduler_job_id=scheduler_job_id_text,
+        )
+        if ground_state_mulliken_only and hasattr(client, "read_first_existing_text"):
+            try:
+                matched = client.read_first_existing_text(summary_candidates)
+            except Exception:
+                matched = None
+            if matched is not None:
+                matched_path, raw_summary = matched
+                parsed_summary = _parse_json_payload(raw_summary)
+                if isinstance(parsed_summary, dict):
+                    preloaded_summary = (matched_path, raw_summary, parsed_summary)
+
+        if preloaded_summary is None:
+            try:
+                discovered_data = client.discover_run_files(
+                    run_dir_text,
+                    include_evaluated_traj=not ground_state_mulliken_only and not is_ct_run,
+                )
+            except Exception:
+                discovered_data = None
+            if discovered_data is not None:
+                for rows in discovered_data.values():
+                    for mt, sz, remote_p in rows:
+                        remote_file_stats[normalize_run_path(remote_p)] = (mt, sz)
+                summary_rows = discovered_data.get("summary") or []
+                summary_by_norm = {normalize_run_path(p): p for _mt, _sz, p in summary_rows}
+                chosen_summary_path = next(
+                    (
+                        summary_by_norm[normalize_run_path(cand)]
+                        for cand in summary_candidates
+                        if normalize_run_path(cand) in summary_by_norm
+                    ),
+                    summary_rows[0][2] if summary_rows else "",
+                )
+                if chosen_summary_path:
+                    try:
+                        raw_summary = client.read_text(chosen_summary_path)
+                        parsed_summary = _parse_json_payload(raw_summary)
+                        if isinstance(parsed_summary, dict):
+                            preloaded_summary = (chosen_summary_path, raw_summary, parsed_summary)
+                    except Exception:
+                        preloaded_summary = None
+
+    skip_evaluated_traj_download = False
+    latest_scan_db_rows: list[tuple[float | None, str]] = []
+    if discovered_data is not None:
+        latest_scan_db_rows = [(mt, p) for mt, _sz, p in (discovered_data.get("scan_endpoints_db") or [])]
+        if _run_mode_for_ingest(run) == "tddft_bond_scan":
+            skip_evaluated_traj_download = _compute_skip_evaluated_traj(latest_scan_db_rows)
+    elif not ground_state_mulliken_only and not is_ct_run and _run_mode_for_ingest(run) == "tddft_bond_scan":
+        latest_scan_db_rows = _find_remote_files_by_path_pattern_with_mtime(
+            client,
+            run_dir_text,
+            "*/scan_endpoints.db",
+            newest_first=True,
+        )
+        skip_evaluated_traj_download = _compute_skip_evaluated_traj(latest_scan_db_rows)
+
+    if use_batch_remote and discovered_data is not None:
+        existing_artifacts = list(
+            Artifact.objects.filter(workflow_run=run).select_related("job").order_by("pk")
+        )
+        existing_by_path = {
+            normalize_run_path(str(art.path or "")): art for art in existing_artifacts
+        }
+        paths_to_fetch: list[str] = []
+        queued_norms: set[str] = set()
+
+        def _queue_remote_download(remote_path: str, existing_art: Artifact | None = None) -> None:
+            norm_path = normalize_run_path(remote_path)
+            if not norm_path or norm_path in queued_norms:
+                return
+            rel_path = normalize_run_path(_relative_artifact_path(run_dir_text, norm_path))
+            art = existing_art or existing_by_path.get(rel_path)
+            _cache_path, has_local_copy, existing_meta = _existing_artifact_local_cache(
+                run, rel_path, existing_artifact=art
+            )
+            if _should_skip_remote_download(
+                download_missing_only=download_missing_only,
+                has_local_copy=has_local_copy,
+                existing_metadata=existing_meta,
+                remote_stat=remote_file_stats.get(norm_path),
+            ):
+                return
+            queued_norms.add(norm_path)
+            paths_to_fetch.append(norm_path)
+
+        if not ground_state_mulliken_only and not is_ct_run:
+            if not skip_evaluated_traj_download:
+                eval_paths = [p for _mt, _sz, p in (discovered_data.get("evaluated_traj") or [])]
+                eval_paths, _ = _select_evaluated_traj_remote_paths(
+                    run_dir_text,
+                    eval_paths,
+                    retain_latest_only=retain_latest_evaluated_only,
+                )
+                for p in eval_paths:
+                    _queue_remote_download(p)
+
+            ranked_scan_dbs = _rank_scan_endpoints_remote_paths(
+                [p for _mt, p in latest_scan_db_rows],
+                run_dir_text=run_dir_text,
+                fallback_source_scheduler_job_id=scheduler_job_id_text,
+            )
+            if ranked_scan_dbs:
+                _queue_remote_download(ranked_scan_dbs[0])
+
+            for _mt, _sz, plot_path in (discovered_data.get("scan_plots") or []):
+                norm_plot = normalize_run_path(plot_path)
+                if not norm_plot or _is_legacy_nested_cluster_tddft_spectrum_artifact(norm_plot):
+                    continue
+                if Path(norm_plot).suffix.lower() != ".csv" and _should_skip_scan_plot_image(norm_plot):
+                    continue
+                _queue_remote_download(norm_plot)
+
+        if not ground_state_mulliken_only and preloaded_summary is not None:
+            summary_payload = preloaded_summary[2]
+            final_block = summary_payload.get("final")
+            if isinstance(final_block, dict):
+                for db_key in (
+                    "dft_db_paths",
+                    "database_paths",
+                    "final_db_paths",
+                    "dft_db_path",
+                    "database_path",
+                    "final_db_path",
+                ):
+                    for raw_db in _iter_summary_db_paths(final_block.get(db_key)):
+                        norm_db = normalize_run_path(_resolved_remote_path(run_dir_text, raw_db))
+                        if _allow_local_download_for_remote_summary_database(norm_db):
+                            _queue_remote_download(norm_db)
+
+            plots_block = summary_payload.get("plots")
+            if isinstance(plots_block, dict) and _allow_local_download_for_remote_summary_image():
+                for key in (
+                    "stacked_uvvis",
+                    "stacked_ct",
+                    "energy_vs_reaction_coordinate",
+                    "converged_state_wavelengths",
+                    "final_tddft_spectrum",
+                ):
+                    raw_plot = str(plots_block.get(key) or "").strip()
+                    if raw_plot and not _should_skip_scan_plot_image(raw_plot):
+                        _queue_remote_download(_resolved_remote_path(run_dir_text, raw_plot))
+                raw_images = plots_block.get("images")
+                if isinstance(raw_images, list):
+                    for raw_image in raw_images:
+                        img_text = str(raw_image or "").strip()
+                        if img_text and not _should_skip_scan_plot_image(img_text):
+                            _queue_remote_download(_resolved_remote_path(run_dir_text, img_text))
+
+            artifacts_block = summary_payload.get("artifacts")
+            if isinstance(artifacts_block, list):
+                normalized_run_dir = normalize_run_path(run_dir_text).rstrip("/")
+                for raw_art in artifacts_block:
+                    if not isinstance(raw_art, str):
+                        continue
+                    art_text = raw_art.strip()
+                    if not art_text or Path(art_text).name == _REACTION_HUB_SUMMARY_FILENAME:
+                        continue
+                    norm_art = normalize_run_path(_resolved_remote_path(run_dir_text, art_text))
+                    if not norm_art.startswith(f"{normalized_run_dir}/"):
+                        continue
+                    suffix = Path(art_text).suffix.lower()
+                    if suffix in {".png", ".jpg", ".jpeg", ".svg", ".gif"}:
+                        if _allow_local_download_for_remote_summary_image() and not _should_skip_scan_plot_image(art_text):
+                            _queue_remote_download(norm_art)
+                    elif suffix == ".db":
+                        if _allow_local_download_for_remote_summary_database(norm_art):
+                            _queue_remote_download(norm_art)
+                    else:
+                        rel_art = _relative_artifact_path(run_dir_text, norm_art)
+                        if _should_download_declared_artifact(rel_art):
+                            _queue_remote_download(norm_art)
+            elif isinstance(artifacts_block, dict):
+                for db_key in ("db_paths", "database_paths", "db_path", "database_path"):
+                    for raw_db in _iter_summary_db_paths(artifacts_block.get(db_key)):
+                        norm_db = normalize_run_path(_resolved_remote_path(run_dir_text, raw_db))
+                        if _allow_local_download_for_remote_summary_database(norm_db):
+                            _queue_remote_download(norm_db)
+
+            for db_key in ("dft_db_paths", "database_paths", "db_paths", "dft_db_path", "database_path", "db_path"):
+                for raw_db in _iter_summary_db_paths(summary_payload.get(db_key)):
+                    norm_db = normalize_run_path(_resolved_remote_path(run_dir_text, raw_db))
+                    if _allow_local_download_for_remote_summary_database(norm_db):
+                        _queue_remote_download(norm_db)
+
+        batch_attempted_paths = set(paths_to_fetch)
+        prefetched_bytes = client.read_files_bytes(paths_to_fetch) if paths_to_fetch else {}
+
+    def _ingest_summary_from_loaded(
+        remote_summary_path: str,
+        raw_summary: str,
+        payload: dict[str, Any],
+    ) -> bool:
         def _upsert_remote_summary_image_artifact(raw_image_path: str, *, plot_key: str = "") -> None:
             image_text = str(raw_image_path or "").strip()
             if not image_text:
@@ -3285,11 +3715,12 @@ def _ingest_remote_summary_for_job(
                 "remote_path": normalized_remote_path,
                 "ingestion_path": normalized_remote_path,
             }
+            remote_stat = remote_file_stats.get(normalized_remote_path)
+            _attach_remote_stat_metadata(metadata, remote_stat)
             if plot_key:
                 metadata["plot_key"] = plot_key
-            source_scheduler_job_id = str(job.scheduler_job_id or "").strip()
-            if source_scheduler_job_id:
-                metadata["source_scheduler_job_id"] = source_scheduler_job_id
+            if scheduler_job_id_text:
+                metadata["source_scheduler_job_id"] = scheduler_job_id_text
 
             if not allow_local_download:
                 metadata["remote_only"] = True
@@ -3306,33 +3737,30 @@ def _ingest_remote_summary_for_job(
                 )
                 return
 
-            local_cache_path = _remote_cache_target_path(run, stored_path)
-            existing_artifact = (
-                Artifact.objects.filter(workflow_run=run, path=stored_path).only("metadata").first()
+            local_cache_path, has_existing_local_copy, existing_metadata = _existing_artifact_local_cache(
+                run, stored_path
             )
-            existing_metadata = (
-                existing_artifact.metadata
-                if existing_artifact is not None and isinstance(existing_artifact.metadata, dict)
-                else {}
-            )
-            existing_cache_path_text = str(existing_metadata.get("local_cache_path") or "").strip()
-            has_existing_local_copy = False
-            if existing_cache_path_text:
-                existing_cache_path = Path(existing_cache_path_text)
-                has_existing_local_copy = existing_cache_path.exists() and existing_cache_path.is_file()
-                if has_existing_local_copy:
-                    local_cache_path = existing_cache_path
-            if not has_existing_local_copy and local_cache_path.exists() and local_cache_path.is_file():
-                has_existing_local_copy = True
-
             image_bytes = None
-            should_fetch_remote = not (download_missing_only and has_existing_local_copy)
-            if should_fetch_remote:
-                image_bytes = _read_remote_file_bytes(client, normalized_remote_path)
+            skip_fetch = (
+                normalized_remote_path in fetched_in_call and has_existing_local_copy
+            ) or _should_skip_remote_download(
+                download_missing_only=download_missing_only,
+                has_local_copy=has_existing_local_copy,
+                existing_metadata=existing_metadata,
+                remote_stat=remote_stat,
+            )
+            if not skip_fetch:
+                image_bytes = _fetch_remote_bytes_with_cache(
+                    client,
+                    normalized_remote_path,
+                    prefetched_bytes=prefetched_bytes,
+                    batch_attempted_paths=batch_attempted_paths,
+                )
             if image_bytes is not None:
                 try:
                     local_cache_path.parent.mkdir(parents=True, exist_ok=True)
                     local_cache_path.write_bytes(image_bytes)
+                    fetched_in_call.add(normalized_remote_path)
                 except Exception:
                     image_bytes = None
             has_local_copy = bool(image_bytes is not None or has_existing_local_copy)
@@ -3367,9 +3795,10 @@ def _ingest_remote_summary_for_job(
                 "remote_path": normalized_remote_path,
                 "ingestion_path": normalized_remote_path,
             }
-            source_scheduler_job_id = str(job.scheduler_job_id or "").strip()
-            if source_scheduler_job_id:
-                metadata["source_scheduler_job_id"] = source_scheduler_job_id
+            remote_stat = remote_file_stats.get(normalized_remote_path)
+            _attach_remote_stat_metadata(metadata, remote_stat)
+            if scheduler_job_id_text:
+                metadata["source_scheduler_job_id"] = scheduler_job_id_text
 
             if not allow_local_download:
                 metadata["remote_only"] = True
@@ -3386,33 +3815,30 @@ def _ingest_remote_summary_for_job(
                 )
                 return
 
-            local_cache_path = _remote_cache_target_path(run, stored_path)
-            existing_artifact = (
-                Artifact.objects.filter(workflow_run=run, path=stored_path).only("metadata").first()
+            local_cache_path, has_existing_local_copy, existing_metadata = _existing_artifact_local_cache(
+                run, stored_path
             )
-            existing_metadata = (
-                existing_artifact.metadata
-                if existing_artifact is not None and isinstance(existing_artifact.metadata, dict)
-                else {}
-            )
-            existing_cache_path_text = str(existing_metadata.get("local_cache_path") or "").strip()
-            has_existing_local_copy = False
-            if existing_cache_path_text:
-                existing_cache_path = Path(existing_cache_path_text)
-                has_existing_local_copy = existing_cache_path.exists() and existing_cache_path.is_file()
-                if has_existing_local_copy:
-                    local_cache_path = existing_cache_path
-            if not has_existing_local_copy and local_cache_path.exists() and local_cache_path.is_file():
-                has_existing_local_copy = True
-
             db_bytes = None
-            should_fetch_remote = not (download_missing_only and has_existing_local_copy)
-            if should_fetch_remote:
-                db_bytes = _read_remote_file_bytes(client, normalized_remote_path)
+            skip_fetch = (
+                normalized_remote_path in fetched_in_call and has_existing_local_copy
+            ) or _should_skip_remote_download(
+                download_missing_only=download_missing_only,
+                has_local_copy=has_existing_local_copy,
+                existing_metadata=existing_metadata,
+                remote_stat=remote_stat,
+            )
+            if not skip_fetch:
+                db_bytes = _fetch_remote_bytes_with_cache(
+                    client,
+                    normalized_remote_path,
+                    prefetched_bytes=prefetched_bytes,
+                    batch_attempted_paths=batch_attempted_paths,
+                )
             if db_bytes is not None:
                 try:
                     local_cache_path.parent.mkdir(parents=True, exist_ok=True)
                     local_cache_path.write_bytes(db_bytes)
+                    fetched_in_call.add(normalized_remote_path)
                 except Exception:
                     db_bytes = None
             has_local_copy = bool(db_bytes is not None or has_existing_local_copy)
@@ -3433,21 +3859,6 @@ def _ingest_remote_summary_for_job(
                     "metadata": metadata,
                 },
             )
-
-        def _iter_summary_db_paths(raw_value: object) -> list[str]:
-            if isinstance(raw_value, str):
-                value = raw_value.strip()
-                return [value] if value else []
-            if isinstance(raw_value, list):
-                values: list[str] = []
-                for entry in raw_value:
-                    if not isinstance(entry, str):
-                        continue
-                    value = entry.strip()
-                    if value:
-                        values.append(value)
-                return values
-            return []
 
         def _upsert_declared_artifact(raw_path: str) -> None:
             path_text = str(raw_path or "").strip()
@@ -3503,46 +3914,37 @@ def _ingest_remote_summary_for_job(
                 "remote_path": normalized_remote_path,
                 "ingestion_path": normalized_remote_path,
             }
-            source_scheduler_job_id = str(job.scheduler_job_id or "").strip()
-            if source_scheduler_job_id:
-                metadata["source_scheduler_job_id"] = source_scheduler_job_id
+            remote_stat = remote_file_stats.get(normalized_remote_path)
+            _attach_remote_stat_metadata(metadata, remote_stat)
+            if scheduler_job_id_text:
+                metadata["source_scheduler_job_id"] = scheduler_job_id_text
 
-            local_cache_path = _remote_cache_target_path(run, stored_path)
-            existing = Artifact.objects.filter(workflow_run=run, path=stored_path).first()
-            existing_metadata = existing.metadata if existing and isinstance(existing.metadata, dict) else {}
-            existing_cache = Path(str(existing_metadata.get("local_cache_path") or ""))
-            has_local_copy = existing_cache.is_file() if str(existing_cache) not in {"", "."} else False
-            if has_local_copy:
-                local_cache_path = existing_cache
-
-            download_cubes = bool(getattr(settings, "REACTION_HUB_INGEST_DOWNLOAD_CUBES", False))
-            retained_suffixes = {
-                ".txt", ".csv", ".json", ".png", ".jpg", ".jpeg", ".svg",
-                ".extxyz", ".xyz", ".pov", ".ini", ".py", ".sh",
-            }
-            if download_cubes:
-                retained_suffixes.update({".cub", ".cube"})
-            skip_download_names = {"log.txt", "orca.out", "orca.molden.input"}
-            is_scratch_intermediate = (
-                "step_" in Path(stored_path).parts
-                or any(p.startswith("step_") for p in Path(stored_path).parts)
-                or Path(stored_path).name.endswith(("_config.txt", "_log.txt", ".mwfn"))
+            local_cache_path, has_local_copy, existing_metadata = _existing_artifact_local_cache(
+                run, stored_path
             )
             content = None
-            if (
-                suffix in retained_suffixes
-                and Path(stored_path).name.lower() not in skip_download_names
-                and not is_scratch_intermediate
-                and not (download_missing_only and has_local_copy)
-            ):
-                content = _read_remote_file_bytes(client, normalized_remote_path)
-
+            skip_fetch = (
+                normalized_remote_path in fetched_in_call and has_local_copy
+            ) or _should_skip_remote_download(
+                download_missing_only=download_missing_only,
+                has_local_copy=has_local_copy,
+                existing_metadata=existing_metadata,
+                remote_stat=remote_stat,
+            )
+            if _should_download_declared_artifact(stored_path) and not skip_fetch:
+                content = _fetch_remote_bytes_with_cache(
+                    client,
+                    normalized_remote_path,
+                    prefetched_bytes=prefetched_bytes,
+                    batch_attempted_paths=batch_attempted_paths,
+                )
 
             if content is not None:
                 try:
                     local_cache_path.parent.mkdir(parents=True, exist_ok=True)
                     local_cache_path.write_bytes(content)
                     has_local_copy = True
+                    fetched_in_call.add(normalized_remote_path)
                 except OSError:
                     pass
             if has_local_copy:
@@ -3626,8 +4028,8 @@ def _ingest_remote_summary_for_job(
                             "kind": ArtifactKind.STRUCTURE,
                             "label": "structure:reaction_hub_final.xyz",
                             "metadata": {"source": "remote_summary", "is_final_structure": True},
-                    },
-                )
+                        },
+                    )
 
             cluster_fragment = final.get("cluster_fragment")
             if isinstance(cluster_fragment, dict):
@@ -3734,103 +4136,194 @@ def _ingest_remote_summary_for_job(
                 )
         return True
 
-    for remote_summary_path in _remote_summary_candidate_paths(
-        run_dir_text,
-        scheduler_job_id=job.scheduler_job_id,
-    ):
-        if _ingest_summary_from_remote_path(remote_summary_path, require_exists_check=True):
+    def _ingest_summary_from_remote_path(remote_summary_path: str, *, require_exists_check: bool) -> bool:
+        if require_exists_check:
+            try:
+                exists = bool(client.file_exists(remote_summary_path))
+            except Exception:
+                return False
+            if not exists:
+                return False
+
+        try:
+            raw_summary = client.read_text(remote_summary_path)
+            payload = _parse_json_payload(raw_summary)
+        except Exception:
+            return False
+        if not isinstance(payload, dict):
+            return False
+        return _ingest_summary_from_loaded(remote_summary_path, raw_summary, payload)
+
+    def _persist_discovered_and_summary() -> bool:
+        available_evaluated_count = 0
+        if not ground_state_mulliken_only and not is_ct_run and not skip_evaluated_traj_download:
+            prefetched_eval = (
+                [p for _mt, _sz, p in (discovered_data.get("evaluated_traj") or [])]
+                if discovered_data is not None
+                else None
+            )
+            available_evaluated_count = _download_remote_evaluated_traj_artifacts(
+                run,
+                run_dir_text,
+                client,
+                download_missing_only=download_missing_only,
+                fallback_source_scheduler_job_id=scheduler_job_id_text,
+                retain_latest_only=retain_latest_evaluated_only,
+                prefetched_remote_paths=prefetched_eval,
+                remote_file_stats=remote_file_stats or None,
+                prefetched_bytes=prefetched_bytes,
+                batch_attempted_paths=batch_attempted_paths,
+                fetched_in_call=fetched_in_call,
+            )
+
+        available_scan_db_count = 0
+        available_scan_plot_count = 0
+        if not ground_state_mulliken_only and not is_ct_run:
+            prefetched_scan_rows = latest_scan_db_rows if latest_scan_db_rows or discovered_data is not None else None
+            available_scan_db_count = _download_remote_scan_endpoints_db_artifacts(
+                run,
+                run_dir_text,
+                client,
+                download_missing_only=download_missing_only,
+                fallback_source_scheduler_job_id=scheduler_job_id_text,
+                prefetched_scan_rows=prefetched_scan_rows,
+                remote_file_stats=remote_file_stats or None,
+                prefetched_bytes=prefetched_bytes,
+                batch_attempted_paths=batch_attempted_paths,
+                fetched_in_call=fetched_in_call,
+            )
+            prefetched_plots = (
+                [p for _mt, _sz, p in (discovered_data.get("scan_plots") or [])]
+                if discovered_data is not None
+                else None
+            )
+            available_scan_plot_count = _download_remote_scan_plot_artifacts(
+                run,
+                run_dir_text,
+                client,
+                download_missing_only=download_missing_only,
+                fallback_source_scheduler_job_id=scheduler_job_id_text,
+                prefetched_remote_paths=prefetched_plots,
+                remote_file_stats=remote_file_stats or None,
+                prefetched_bytes=prefetched_bytes,
+                batch_attempted_paths=batch_attempted_paths,
+                fetched_in_call=fetched_in_call,
+            )
+            _retain_spectrum_csv_artifacts(run)
+
+        if preloaded_summary is not None:
+            if _ingest_summary_from_loaded(*preloaded_summary):
+                return _return_with_latest_evaluated_traj_fmax(True)
+        elif discovered_data is None:
+            for remote_summary_path in _remote_summary_candidate_paths(
+                run_dir_text,
+                scheduler_job_id=job.scheduler_job_id,
+            ):
+                if _ingest_summary_from_remote_path(remote_summary_path, require_exists_check=True):
+                    return _return_with_latest_evaluated_traj_fmax(True)
+
+            latest_summary_path = _find_latest_remote_file(client, run_dir_text, _REACTION_HUB_SUMMARY_FILENAME)
+            if latest_summary_path and _ingest_summary_from_remote_path(
+                latest_summary_path, require_exists_check=False
+            ):
+                return _return_with_latest_evaluated_traj_fmax(True)
+
+        if discovered_data is not None:
+            orca_rows = discovered_data.get("orca_out") or []
+            remote_orca_out = orca_rows[0][2] if orca_rows else ""
+        else:
+            remote_orca_out = _find_latest_remote_file(client, run_dir_text, "orca.out")
+
+        if not remote_orca_out:
+            return _return_with_latest_evaluated_traj_fmax(
+                (available_evaluated_count > 0)
+                or (available_scan_db_count > 0)
+                or (available_scan_plot_count > 0)
+            )
+
+        log_artifact, _ = Artifact.objects.update_or_create(
+            workflow_run=run,
+            path=_relative_artifact_path(run_dir_text, remote_orca_out),
+            defaults={
+                "kind": ArtifactKind.LOG,
+                "label": "orca_out:remote_final",
+                "metadata": {
+                    "source": "remote_reference_only",
+                    "remote_only": True,
+                    "retained_on_hpc": True,
+                    "raw_fetch_disabled": True,
+                    "remote_path": normalize_run_path(remote_orca_out),
+                },
+            },
+        )
+        if not settings.REACTION_HUB_INGEST_REMOTE_ORCA_READ:
             return _return_with_latest_evaluated_traj_fmax(True)
 
-    latest_summary_path = _find_latest_remote_file(client, run_dir_text, _REACTION_HUB_SUMMARY_FILENAME)
-    if latest_summary_path and _ingest_summary_from_remote_path(
-        latest_summary_path, require_exists_check=False
-    ):
+        if not hasattr(client, "read_text"):
+            return _return_with_latest_evaluated_traj_fmax(True)
+        try:
+            if hasattr(client, "exec_checked"):
+                orca_text = client.exec_checked(f"tail -n 25000 {shlex.quote(remote_orca_out)}")
+            else:
+                orca_text = client.read_text(remote_orca_out)
+        except Exception:
+            return _return_with_latest_evaluated_traj_fmax(True)
+        parsed = _parse_orca_output_details_from_text(orca_text)
+        if not parsed:
+            return _return_with_latest_evaluated_traj_fmax(True)
+
+        energy_h = parsed.get("energy_hartree")
+        if energy_h is not None:
+            _upsert_property(
+                run=run,
+                name="final_single_point_energy",
+                unit="Eh",
+                value_float=float(energy_h),
+                source_artifact=log_artifact,
+                metadata={"source": "remote_orca_parse"},
+            )
+        energy_eV = parsed.get("energy_eV")
+        if energy_eV is not None:
+            _upsert_property(
+                run=run,
+                name="final_single_point_energy_eV",
+                unit="eV",
+                value_float=float(energy_eV),
+                source_artifact=log_artifact,
+                metadata={"source": "remote_orca_parse"},
+            )
+
+        charge_rows = parsed.get("mulliken_charges")
+        if isinstance(charge_rows, list) and charge_rows:
+            charges = [float(row["charge"]) for row in charge_rows if "charge" in row]
+            symbols = [str(row.get("symbol", "")) for row in charge_rows]
+            _store_charges_payload(
+                run=run,
+                charges=charges,
+                symbols=symbols,
+                source_artifact=log_artifact,
+                charge_method="mulliken",
+            )
+
+        force_rows = parsed.get("forces_eV_A")
+        if isinstance(force_rows, list) and force_rows:
+            vectors = [list(map(float, row["force"])) for row in force_rows if "force" in row]
+            symbols = [str(row.get("symbol", "")) for row in force_rows]
+            _store_forces_payload(
+                run=run,
+                vectors=vectors,
+                symbols=symbols,
+                source_artifact=log_artifact,
+            )
+
         return _return_with_latest_evaluated_traj_fmax(True)
 
-    remote_orca_out = _find_latest_remote_file(client, run_dir_text, "orca.out")
-    if not remote_orca_out:
-        return _return_with_latest_evaluated_traj_fmax(
-            (available_evaluated_count > 0)
-            or (available_scan_db_count > 0)
-            or (available_scan_plot_count > 0)
-        )
-
-    log_artifact, _ = Artifact.objects.update_or_create(
-        workflow_run=run,
-        path=_relative_artifact_path(run_dir_text, remote_orca_out),
-        defaults={
-            "kind": ArtifactKind.LOG,
-            "label": "orca_out:remote_final",
-            "metadata": {
-                "source": "remote_reference_only",
-                "remote_only": True,
-                "retained_on_hpc": True,
-                "raw_fetch_disabled": True,
-                "remote_path": normalize_run_path(remote_orca_out),
-            },
-        },
-    )
-    if not settings.REACTION_HUB_INGEST_REMOTE_ORCA_READ:
-        return _return_with_latest_evaluated_traj_fmax(True)
-
-    if not hasattr(client, "read_text"):
-        return _return_with_latest_evaluated_traj_fmax(True)
-    try:
-        if hasattr(client, "exec_checked"):
-            orca_text = client.exec_checked(f"tail -n 25000 {shlex.quote(remote_orca_out)}")
-        else:
-            orca_text = client.read_text(remote_orca_out)
-    except Exception:
-        return _return_with_latest_evaluated_traj_fmax(True)
-    parsed = _parse_orca_output_details_from_text(orca_text)
-    if not parsed:
-        return _return_with_latest_evaluated_traj_fmax(True)
-
-    energy_h = parsed.get("energy_hartree")
-    if energy_h is not None:
-        _upsert_property(
-            run=run,
-            name="final_single_point_energy",
-            unit="Eh",
-            value_float=float(energy_h),
-            source_artifact=log_artifact,
-            metadata={"source": "remote_orca_parse"},
-        )
-    energy_eV = parsed.get("energy_eV")
-    if energy_eV is not None:
-        _upsert_property(
-            run=run,
-            name="final_single_point_energy_eV",
-            unit="eV",
-            value_float=float(energy_eV),
-            source_artifact=log_artifact,
-            metadata={"source": "remote_orca_parse"},
-        )
-
-    charge_rows = parsed.get("mulliken_charges")
-    if isinstance(charge_rows, list) and charge_rows:
-        charges = [float(row["charge"]) for row in charge_rows if "charge" in row]
-        symbols = [str(row.get("symbol", "")) for row in charge_rows]
-        _store_charges_payload(
-            run=run,
-            charges=charges,
-            symbols=symbols,
-            source_artifact=log_artifact,
-            charge_method="mulliken",
-        )
-
-    force_rows = parsed.get("forces_eV_A")
-    if isinstance(force_rows, list) and force_rows:
-        vectors = [list(map(float, row["force"])) for row in force_rows if "force" in row]
-        symbols = [str(row.get("symbol", "")) for row in force_rows]
-        _store_forces_payload(
-            run=run,
-            vectors=vectors,
-            symbols=symbols,
-            source_artifact=log_artifact,
-        )
-
-    return _return_with_latest_evaluated_traj_fmax(True)
+    # Batch-prefetched paths perform zero SSH during persistence, so one atomic
+    # transaction covers all job rows without holding a SQLite lock over SSH.
+    if use_batch_remote and (discovered_data is not None or preloaded_summary is not None):
+        with transaction.atomic():
+            return _persist_discovered_and_summary()
+    return _persist_discovered_and_summary()
 
 
 def _resolve_workflow_definition_for_ingest(*, workflow_name: str, code_path: str, description: str) -> WorkflowDefinition:
@@ -4190,6 +4683,11 @@ def _sync_workflow_run_from_job(job: JobRecord) -> bool:
     run = job.workflow_run
     update_fields: list[str] = []
     target_status = _workflow_status_from_job_status(job.status)
+    if str(run.status or "").strip().lower() == "cancelled" and job.status in {
+        JobStatus.CANCELLED,
+        JobStatus.DELETED,
+    }:
+        target_status = None
 
     if target_status and run.status != target_status:
         run.status = target_status
@@ -4258,15 +4756,337 @@ def _slurm_runtime_seconds(value: object) -> int | None:
     return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
 
 
+def _mark_job_deleted_missing_root(
+    job: JobRecord,
+    remote_root: str,
+    *,
+    debug_fn: Callable[[str], None] | None = None,
+) -> bool:
+    reason = f"Remote run directory missing on HPC: {remote_root}"
+    if debug_fn is not None:
+        system_name = job.hpc_system.name if job.hpc_system else "unknown"
+        debug_fn(
+            f"System {system_name}: marking job {job.scheduler_job_id} deleted; "
+            f"missing remote root {remote_root}."
+        )
+    status_changed = job.transition_to(
+        JobStatus.DELETED,
+        message="Remote run directory missing on HPC; marked deleted.",
+        payload={
+            "remote_run_root": remote_root,
+            "detected_by": "sync_hpc_jobs",
+        },
+    )
+    reason_changed = False
+    if job.failure_reason != reason:
+        job.failure_reason = reason
+        job.save(update_fields=["failure_reason", "updated_at"])
+        reason_changed = True
+    run_changed = _sync_workflow_run_from_job(job)
+    return status_changed or reason_changed or run_changed
+
+
+def _is_path_within_job_roots(path_text: str, roots: list[str]) -> bool:
+    normalized = canonical_run_path(path_text)
+    if not normalized.startswith("/"):
+        return False
+    for root in roots:
+        clean_root = canonical_run_path(root).rstrip("/")
+        if clean_root and (normalized == clean_root or normalized.startswith(f"{clean_root}/")):
+            return True
+    return False
+
+
+def _unique_nonempty_paths(paths: list[str]) -> list[str]:
+    unique: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        value = canonical_run_path(raw)
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        unique.append(value)
+    return unique
+
+
+def _missing_snapshot_probe_paths(
+    job: JobRecord,
+    remote_root: str,
+) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
+    job_id_text = str(job.scheduler_job_id or "").strip()
+    summary_candidates = _remote_summary_candidate_paths(
+        remote_root,
+        scheduler_job_id=job_id_text,
+    )
+    complete_candidates = [
+        f"{remote_root}/iteration_complete.txt",
+        f"{remote_root}/TDDFT_active_learning_shared/iteration_complete.txt",
+    ]
+    error_candidates = [
+        f"{remote_root}/error.log",
+        f"{remote_root}/TDDFT_active_learning_shared/error.log",
+    ]
+    if job_id_text:
+        complete_candidates.extend(
+            [
+                f"{remote_root}/{job_id_text}/iteration_complete.txt",
+                f"{remote_root}/{job_id_text}/TDDFT_active_learning_shared/iteration_complete.txt",
+            ]
+        )
+        error_candidates.append(f"{remote_root}/{job_id_text}/error.log")
+
+    allowed_roots = _unique_nonempty_paths(
+        [remote_root, canonical_run_path(job.remote_workdir)]
+    )
+    allowed_roots = [root for root in allowed_roots if root.startswith("/")]
+
+    slurm_logs: list[str] = []
+    if job_id_text:
+        slurm_logs.append(f"{remote_root}/slurm-{job_id_text}.out")
+    stderr_path = canonical_run_path(job.stderr_path)
+    if _is_path_within_job_roots(stderr_path, allowed_roots):
+        slurm_logs.append(stderr_path)
+    slurm_logs = _unique_nonempty_paths(slurm_logs)
+
+    workflow_logs: list[str] = []
+    if job_id_text:
+        workflow_logs.append(f"{remote_root}/workflow.{job_id_text}.log")
+    stdout_path = canonical_run_path(job.stdout_path)
+    if _is_path_within_job_roots(stdout_path, allowed_roots):
+        workflow_logs.append(stdout_path)
+    workflow_logs = _unique_nonempty_paths(workflow_logs)
+    return summary_candidates, complete_candidates, error_candidates, slurm_logs, workflow_logs
+
+
+def _prefetch_missing_snapshot_remote_files(
+    client: object,
+    jobs: list[JobRecord],
+    *,
+    remote_root_exists: dict[str, bool],
+) -> tuple[dict[str, int | None], dict[str, str]] | None:
+    """Batch bounded mtime and Slurm log-tail reads across missing-snapshot jobs."""
+    if not jobs or not hasattr(client, "exec_checked"):
+        return None
+
+    all_files: list[str] = []
+    slurm_logs: list[str] = []
+    for job in jobs:
+        if str(job.workflow_run.status or "").strip().lower() == "cancelled":
+            continue
+        remote_root = _job_remote_run_root(job)
+        if not remote_root or remote_root_exists.get(remote_root) is False:
+            continue
+        summary_c, complete_c, error_c, s_logs, w_logs = _missing_snapshot_probe_paths(
+            job, remote_root
+        )
+        all_files.extend([*summary_c, *complete_c, *error_c, *s_logs, *w_logs])
+        slurm_logs.extend(s_logs)
+
+    all_files = _unique_nonempty_paths(all_files)
+    slurm_logs = _unique_nonempty_paths(slurm_logs)
+    if not all_files:
+        return {}, {}
+
+    quoted_all = " ".join(shlex.quote(path) for path in all_files)
+    cmd_parts = [
+        f"for p in {quoted_all}; do "
+        "if [ -f \"$p\" ]; then "
+        "mt=$(stat -c '%Y' \"$p\" 2>/dev/null || echo 0); "
+        "printf 'FILE|%s|%s\\n' \"$mt\" \"$p\"; "
+        "fi; done"
+    ]
+    if slurm_logs:
+        quoted_slurm = " ".join(shlex.quote(path) for path in slurm_logs)
+        cmd_parts.append(
+            f"for p in {quoted_slurm}; do "
+            "if [ -f \"$p\" ]; then "
+            "printf '__RH_SLURM_TAIL_START__|%s\\n' \"$p\"; "
+            "tail -n 40 -- \"$p\" 2>/dev/null || true; "
+            "printf '\\n__RH_SLURM_TAIL_END__\\n'; "
+            "fi; done"
+        )
+
+    try:
+        output = str(client.exec_checked("; ".join(cmd_parts)))
+    except Exception:
+        return None
+
+    file_mtimes: dict[str, int | None] = {}
+    slurm_tails: dict[str, list[str]] = {}
+    current_slurm_path = ""
+    for line in output.splitlines():
+        if line.startswith("__RH_SLURM_TAIL_START__|"):
+            current_slurm_path = canonical_run_path(line.split("|", 1)[1])
+            slurm_tails.setdefault(current_slurm_path, [])
+            continue
+        if line == "__RH_SLURM_TAIL_END__":
+            current_slurm_path = ""
+            continue
+        if current_slurm_path:
+            slurm_tails[current_slurm_path].append(line)
+            continue
+        if not line.startswith("FILE|"):
+            continue
+        parts = line.split("|", 2)
+        if len(parts) != 3:
+            continue
+        _tag, mt_text, path_text = parts
+        try:
+            mt_val = int(mt_text.strip())
+            file_mtimes[canonical_run_path(path_text)] = mt_val if mt_val > 0 else None
+        except ValueError:
+            file_mtimes[canonical_run_path(path_text)] = None
+
+    return file_mtimes, {path: "\n".join(lines) for path, lines in slurm_tails.items()}
+
+
+def _probe_missing_snapshot_remote_state(
+    client: object,
+    job: JobRecord,
+    remote_root: str,
+    *,
+    prefetched: tuple[dict[str, int | None], dict[str, str]] | None = None,
+) -> tuple[str, str, dict[str, Any]] | None:
+    """Infer job state from bounded remote run files when Slurm has no snapshot."""
+    if prefetched is None:
+        prefetched = _prefetch_missing_snapshot_remote_files(
+            client, [job], remote_root_exists={remote_root: True}
+        )
+    if prefetched is None:
+        return None
+    file_mtimes, slurm_tails = prefetched
+
+    job_id_text = str(job.scheduler_job_id or "").strip()
+    summary_candidates, complete_candidates, error_candidates, slurm_logs, workflow_logs = (
+        _missing_snapshot_probe_paths(job, remote_root)
+    )
+    slurm_tail_text = "\n".join(slurm_tails.get(path, "") for path in slurm_logs)
+    slurm_upper = slurm_tail_text.upper()
+    if any(
+        token in slurm_upper
+        for token in ("DUE TO TIME LIMIT", "OUT_OF_MEMORY", "OUT OF MEMORY", "OOM-KILL", "PREEMPTED")
+    ):
+        return (
+            JobStatus.FAILED,
+            "Slurm log reported time limit or memory termination; scheduler snapshot unavailable.",
+            {"state": "FAILED", "source": "remote_slurm_log", "detected_by": "sync_hpc_jobs"},
+        )
+    if "CANCELLED AT " in slurm_upper or "CANCELLED BY " in slurm_upper:
+        return (
+            JobStatus.CANCELLED,
+            "Slurm log reported job cancellation; scheduler snapshot unavailable.",
+            {"state": "CANCELLED", "source": "remote_slurm_log", "detected_by": "sync_hpc_jobs"},
+        )
+
+    job_ref_dt = job.submitted_at or job.created_at
+    job_ref_epoch = float(job_ref_dt.timestamp()) if job_ref_dt is not None else None
+    wf_mtimes = [
+        file_mtimes[p] for p in workflow_logs if p in file_mtimes and file_mtimes[p] is not None
+    ]
+    latest_wf_mtime = max(wf_mtimes) if wf_mtimes else None
+    has_execution_logs = any(p in file_mtimes for p in (*slurm_logs, *workflow_logs))
+
+    def _is_fresh_for_job(path: str, mtime: int | None) -> bool:
+        if job_id_text and f"/{job_id_text}/" in path:
+            return True
+        if mtime is None:
+            return not has_execution_logs and job_ref_epoch is None
+        if job_ref_epoch is not None and mtime < job_ref_epoch - 300:
+            return False
+        if latest_wf_mtime is not None and mtime < latest_wf_mtime - 60:
+            return False
+        return True
+
+    fresh_markers = [
+        (p, file_mtimes[p])
+        for p in _unique_nonempty_paths([*summary_candidates, *complete_candidates])
+        if p in file_mtimes and _is_fresh_for_job(p, file_mtimes[p])
+    ]
+    fresh_errors = [
+        (p, file_mtimes[p])
+        for p in _unique_nonempty_paths(error_candidates)
+        if p in file_mtimes and _is_fresh_for_job(p, file_mtimes[p])
+    ]
+    max_error_mtime = max((mt or 0 for _, mt in fresh_errors), default=-1)
+    max_marker_mtime = max((mt or 0 for _, mt in fresh_markers), default=-1)
+
+    if fresh_errors and (not fresh_markers or max_error_mtime > max_marker_mtime):
+        return (
+            JobStatus.FAILED,
+            "Remote error.log found without newer completion marker; scheduler snapshot unavailable.",
+            {"state": "FAILED", "source": "remote_error_log", "detected_by": "sync_hpc_jobs"},
+        )
+    if fresh_markers:
+        return (
+            JobStatus.COMPLETED,
+            "Inferred completed from remote completion marker; scheduler snapshot unavailable.",
+            {
+                "state": "COMPLETED",
+                "source": "remote_completion_marker",
+                "marker_path": fresh_markers[0][0],
+                "detected_by": "sync_hpc_jobs",
+            },
+        )
+    if has_execution_logs:
+        return (
+            JobStatus.FAILED,
+            "Remote execution logs found without completion marker; scheduler snapshot unavailable.",
+            {"state": "FAILED", "source": "remote_logs_incomplete", "detected_by": "sync_hpc_jobs"},
+        )
+    if job_ref_dt is not None and (timezone.now() - job_ref_dt) >= timedelta(minutes=5):
+        return (
+            JobStatus.CANCELLED,
+            "Job absent from scheduler with no remote execution logs; inferred cancelled.",
+            {"state": "CANCELLED", "source": "missing_scheduler_no_logs", "detected_by": "sync_hpc_jobs"},
+        )
+    return None
+
+
+def _resolve_missing_scheduler_snapshot(
+    client: object,
+    job: JobRecord,
+    *,
+    remote_root_exists: dict[str, bool],
+    prefetched: tuple[dict[str, int | None], dict[str, str]] | None = None,
+) -> tuple[str, str, dict[str, Any]] | None:
+    remote_root = _job_remote_run_root(job)
+    root_exists = remote_root_exists.get(remote_root) if remote_root else None
+    if str(job.workflow_run.status or "").strip().lower() == "cancelled":
+        if remote_root and root_exists is False:
+            return (
+                JobStatus.DELETED,
+                "",
+                {"remote_run_root": remote_root, "source": "workflow_run_cancelled"},
+            )
+        return (
+            JobStatus.CANCELLED,
+            "Workflow run already marked cancelled; job absent from scheduler.",
+            {"state": "CANCELLED", "source": "workflow_run_cancelled", "detected_by": "sync_hpc_jobs"},
+        )
+    if remote_root and root_exists is False:
+        return (
+            JobStatus.DELETED,
+            "",
+            {"remote_run_root": remote_root, "source": "missing_remote_root"},
+        )
+    if remote_root:
+        return _probe_missing_snapshot_remote_state(
+            client, job, remote_root, prefetched=prefetched
+        )
+    return None
+
+
 def sync_hpc_jobs(
     *,
     client_factory: Callable[[HPCSystem], object] | None = None,
     force_reingestion: bool = False,
     retry_failed_ingestion: bool = False,
+    job_ids: list[int] | None = None,
     debug: bool = False,
 ) -> dict:
     debug_enabled = bool(debug)
     retry_failed_enabled = bool(retry_failed_ingestion)
+    target_job_ids = {int(j) for j in job_ids if int(j) > 0} if job_ids else None
 
     def _debug(message: str) -> None:
         logger.info(f"[sync_hpc_jobs] {message}")
@@ -4304,11 +5124,10 @@ def sync_hpc_jobs(
     )
 
     for system in systems:
-        jobs_all = list(
-            JobRecord.objects.filter(hpc_system=system)
-            .exclude(status=JobStatus.DELETED)
-            .select_related("workflow_run")
-        )
+        qs = JobRecord.objects.filter(hpc_system=system).exclude(status=JobStatus.DELETED)
+        if target_job_ids is not None:
+            qs = qs.filter(pk__in=target_job_ids)
+        jobs_all = list(qs.select_related("workflow_run"))
         if not jobs_all:
             continue
 
@@ -4402,55 +5221,100 @@ def sync_hpc_jobs(
                     _debug(
                         f"System {system.name}: received {len(snapshots)} scheduler snapshots."
                     )
-                remote_root_exists = _query_remote_run_root_exists(client, deletion_watch_jobs)
-                if deletion_watch_jobs:
+                missing_snapshot_jobs = [
+                    job for job in active_jobs if snapshots.get(job.scheduler_job_id) is None
+                ]
+                root_watch_jobs = deletion_watch_jobs + missing_snapshot_jobs
+                remote_root_exists = _query_remote_run_root_exists(client, root_watch_jobs)
+                if root_watch_jobs:
                     _debug(
                         f"System {system.name}: checked remote run-root existence for "
                         f"{len(remote_root_exists)} paths."
                     )
+                prefetched_probe = _prefetch_missing_snapshot_remote_files(
+                    client,
+                    missing_snapshot_jobs,
+                    remote_root_exists=remote_root_exists,
+                )
                 ingested_job_ids: set[int] = set()
 
-                def _ingest_outputs_for_job(job: JobRecord) -> bool:
-                    run_path = Path(job.workflow_run.working_directory)
-                    if run_path.exists():
-                        try:
-                            ingest_single_run(run_path)
-                            return True
-                        except Exception:
-                            return False
+                def _ingest_outputs_for_job(job: JobRecord, *, defer_ct_plots: bool = False) -> bool:
+                    token = _DEFER_CT_PLOT_RENDER.set(bool(defer_ct_plots))
                     try:
-                        return bool(
-                            _ingest_remote_summary_for_job(
-                                job,
-                                client,
-                                download_missing_only=force_reingestion,
+                        run_path = Path(job.workflow_run.working_directory)
+                        if run_path.exists():
+                            try:
+                                ingest_single_run(run_path)
+                                return True
+                            except Exception:
+                                return False
+                        try:
+                            return bool(
+                                _ingest_remote_summary_for_job(
+                                    job,
+                                    client,
+                                    download_missing_only=force_reingestion,
+                                )
                             )
-                        )
-                    except Exception:
-                        return False
+                        except Exception as exc:
+                            logger.exception("[sync_hpc_jobs] remote ingest failed for job %s: %s", job.pk, exc)
+                            _debug(f"System {system.name}: remote ingest failed for job {job.pk}: {exc}")
+                            return False
+                    finally:
+                        _DEFER_CT_PLOT_RENDER.reset(token)
 
                 for job in active_jobs:
                     checked += 1
                     snapshot = snapshots.get(job.scheduler_job_id)
+                    inferred_reason = ""
                     if snapshot is None:
-                        _debug(
-                            f"System {system.name}: no scheduler snapshot for job "
-                            f"{job.scheduler_job_id} (db status={job.status})."
+                        resolved = _resolve_missing_scheduler_snapshot(
+                            client,
+                            job,
+                            remote_root_exists=remote_root_exists,
+                            prefetched=prefetched_probe,
                         )
-                        continue
-                    new_status = _normalize_scheduler_state(snapshot.get("state", ""))
+                        if resolved is None:
+                            _debug(
+                                f"System {system.name}: no scheduler snapshot for job "
+                                f"{job.scheduler_job_id} (db status={job.status})."
+                            )
+                            continue
+                        new_status, inferred_reason, resolved_payload = resolved
+                        if new_status == JobStatus.DELETED:
+                            with transaction.atomic():
+                                if _mark_job_deleted_missing_root(
+                                    job,
+                                    str(resolved_payload.get("remote_run_root") or ""),
+                                    debug_fn=_debug,
+                                ):
+                                    updated += 1
+                            continue
+                        snapshot = resolved_payload
+                    else:
+                        new_status = _normalize_scheduler_state(snapshot.get("state", ""))
                     _debug(
                         f"System {system.name}: job {job.scheduler_job_id} "
                         f"{job.status} -> {new_status}."
                     )
-                    status_changed = job.transition_to(
-                        new_status,
-                        message=f"Scheduler update: {snapshot.get('state', '')}",
-                        payload=snapshot,
-                    )
-                    run_changed = _sync_workflow_run_from_job(job)
-                    if status_changed or run_changed:
-                        updated += 1
+                    with transaction.atomic():
+                        status_changed = job.transition_to(
+                            new_status,
+                            message=inferred_reason or f"Scheduler update: {snapshot.get('state', '')}",
+                            payload=snapshot,
+                        )
+                        reason_changed = False
+                        if (
+                            inferred_reason
+                            and new_status in {JobStatus.FAILED, JobStatus.CANCELLED}
+                            and not job.failure_reason
+                        ):
+                            job.failure_reason = inferred_reason
+                            job.save(update_fields=["failure_reason", "updated_at"])
+                            reason_changed = True
+                        run_changed = _sync_workflow_run_from_job(job)
+                        if status_changed or reason_changed or run_changed:
+                            updated += 1
 
                     if new_status == JobStatus.FAILED:
                         runtime_seconds = _slurm_runtime_seconds(snapshot.get("runtime"))
@@ -4466,11 +5330,12 @@ def sync_hpc_jobs(
                         )
                         ingested = _ingest_outputs_for_job(job)
                         if ingested:
-                            try:
-                                upsert_adsorption_energy_for_run(job.workflow_run)
-                            except Exception:
-                                pass
-                            updated += 1
+                            with transaction.atomic():
+                                try:
+                                    upsert_adsorption_energy_for_run(job.workflow_run)
+                                except Exception:
+                                    pass
+                                updated += 1
                         continue
 
                     if new_status != JobStatus.COMPLETED:
@@ -4481,29 +5346,31 @@ def sync_hpc_jobs(
                         f"System {system.name}: ingesting completed job "
                         f"{job.scheduler_job_id}."
                     )
-                    ingested = _ingest_outputs_for_job(job)
-                    if ingested:
-                        try:
-                            upsert_adsorption_energy_for_run(job.workflow_run)
-                        except Exception:
-                            pass
-                        if (
-                            _run_mode_for_ingest(job.workflow_run) == "charge_transfer"
-                            and not _is_ground_state_mulliken_only_run(job.workflow_run)
-                            and not _is_density_analysis_only_run(job.workflow_run)
-                        ):
+                    will_queue_ct_backfill = (
+                        _run_mode_for_ingest(job.workflow_run) == "charge_transfer"
+                        and not _is_ground_state_mulliken_only_run(job.workflow_run)
+                        and not _is_density_analysis_only_run(job.workflow_run)
+                    )
+                    ingested = _ingest_outputs_for_job(job, defer_ct_plots=will_queue_ct_backfill)
+                    with transaction.atomic():
+                        if ingested:
                             try:
-                                from .tasks import backfill_ct_plots_task
+                                upsert_adsorption_energy_for_run(job.workflow_run)
+                            except Exception:
+                                pass
+                            if will_queue_ct_backfill:
+                                try:
+                                    from .tasks import backfill_ct_plots_task
 
-                                backfill_ct_plots_task.delay(job.workflow_run_id)
-                                ct_plot_backfills_queued += 1
-                            except Exception as exc:
-                                _debug(
-                                    f"Could not queue CT plot backfill for run "
-                                    f"{job.workflow_run_id}: {exc}"
-                                )
-                    if _mark_completed_job_failed_if_no_properties(job):
-                        updated += 1
+                                    backfill_ct_plots_task.delay(job.workflow_run_id)
+                                    ct_plot_backfills_queued += 1
+                                except Exception as exc:
+                                    _debug(
+                                        f"Could not queue CT plot backfill for run "
+                                        f"{job.workflow_run_id}: {exc}"
+                                    )
+                        if _mark_completed_job_failed_if_no_properties(job):
+                            updated += 1
 
                 # Re-ingest already-completed jobs only when explicitly requested.
                 # Routine sync ingests active jobs when they transition to completed,
@@ -4516,17 +5383,18 @@ def sync_hpc_jobs(
                         f"{job.scheduler_job_id}."
                     )
                     ingested = _ingest_outputs_for_job(job)
-                    if not ingested:
+                    with transaction.atomic():
+                        if not ingested:
+                            if _mark_completed_job_failed_if_no_properties(job):
+                                updated += 1
+                            continue
+                        updated += 1
+                        try:
+                            upsert_adsorption_energy_for_run(job.workflow_run)
+                        except Exception:
+                            pass
                         if _mark_completed_job_failed_if_no_properties(job):
                             updated += 1
-                        continue
-                    updated += 1
-                    try:
-                        upsert_adsorption_energy_for_run(job.workflow_run)
-                    except Exception:
-                        pass
-                    if _mark_completed_job_failed_if_no_properties(job):
-                        updated += 1
 
                 for job in failed_ingest_jobs:
                     _debug(
@@ -4534,18 +5402,19 @@ def sync_hpc_jobs(
                         f"{job.scheduler_job_id}."
                     )
                     ingested = _ingest_outputs_for_job(job)
-                    if ingested:
-                        try:
-                            upsert_adsorption_energy_for_run(job.workflow_run)
-                        except Exception:
-                            pass
-                        updated += 1
+                    with transaction.atomic():
+                        if ingested:
+                            try:
+                                upsert_adsorption_energy_for_run(job.workflow_run)
+                            except Exception:
+                                pass
+                            updated += 1
 
-                    recovered = False
-                    if _job_marked_failed_for_missing_properties(job):
-                        recovered = _recover_failed_completed_job_if_properties_available(job)
-                    if recovered:
-                        updated += 1
+                        recovered = False
+                        if _job_marked_failed_for_missing_properties(job):
+                            recovered = _recover_failed_completed_job_if_properties_available(job)
+                        if recovered:
+                            updated += 1
 
                 for job in deletion_watch_jobs:
                     remote_root = _job_remote_run_root(job)
@@ -4554,26 +5423,7 @@ def sync_hpc_jobs(
                     exists = remote_root_exists.get(remote_root)
                     if exists is not False:
                         continue
-                    reason = f"Remote run directory missing on HPC: {remote_root}"
-                    _debug(
-                        f"System {system.name}: marking job {job.scheduler_job_id} deleted; "
-                        f"missing remote root {remote_root}."
-                    )
-                    status_changed = job.transition_to(
-                        JobStatus.DELETED,
-                        message="Remote run directory missing on HPC; marked deleted.",
-                        payload={
-                            "remote_run_root": remote_root,
-                            "detected_by": "sync_hpc_jobs",
-                        },
-                    )
-                    reason_changed = False
-                    if job.failure_reason != reason:
-                        job.failure_reason = reason
-                        job.save(update_fields=["failure_reason", "updated_at"])
-                        reason_changed = True
-                    run_changed = _sync_workflow_run_from_job(job)
-                    if status_changed or reason_changed or run_changed:
+                    if _mark_job_deleted_missing_root(job, remote_root, debug_fn=_debug):
                         updated += 1
         except Exception as exc:
             logger.exception(f"[sync_hpc_jobs] System {system.name}: sync failed with error: {exc}")

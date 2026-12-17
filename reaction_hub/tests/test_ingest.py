@@ -234,6 +234,53 @@ def test_slurm_query_jobs_falls_back_to_scontrol_when_sacct_unavailable():
     assert snapshots["12585901"]["exit_code"] == "0:0"
 
 
+def test_slurm_query_jobs_passes_username_to_squeue_and_missing_ids_to_sacct():
+    client = SlurmSSHClient(host="example.org", port=22, username="alice")
+    seen_commands: list[str] = []
+
+    def _fake_run(command: str) -> tuple[str, str, int]:
+        seen_commands.append(command)
+        if command.startswith("squeue "):
+            return ("", "", 0)
+        if command.startswith("sacct "):
+            return ("838596|COMPLETED|01:27:17|wf|/scratch/838596|0:0", "", 0)
+        raise RuntimeError(f"unexpected command: {command}")
+
+    client._run = _fake_run  # type: ignore[method-assign]
+    snapshots = client.query_jobs(["838596"])
+
+    assert snapshots["838596"]["state"] == "COMPLETED"
+    assert "-u alice" in seen_commands[0]
+    assert "-j 838596" in seen_commands[1]
+
+
+def test_slurm_query_jobs_batches_scontrol_and_skips_sacct_retry_when_disabled():
+    client = SlurmSSHClient(host="example.org", port=22, username="user")
+    seen_commands: list[str] = []
+
+    def _fake_run(command: str) -> tuple[str, str, int]:
+        seen_commands.append(command)
+        if command.startswith("squeue "):
+            return ("", "", 0)
+        if command.startswith("sacct "):
+            return ("", "Slurm accounting storage is disabled", 1)
+        if "scontrol -o show job" in command:
+            return (
+                "JobId=1261 JobName=j1 JobState=COMPLETED RunTime=00:05:00 ExitCode=0:0 WorkDir=/home/user/r1\n",
+                "",
+                0,
+            )
+        raise RuntimeError(f"unexpected command: {command}")
+
+    client._run = _fake_run  # type: ignore[method-assign]
+    snapshots = client.query_jobs(["1261", "1262"])
+
+    assert snapshots["1261"]["state"] == "COMPLETED"
+    assert "1262" not in snapshots
+    assert sum(1 for cmd in seen_commands if cmd.startswith("sacct ")) == 1
+    assert sum(1 for cmd in seen_commands if "scontrol -o show job" in cmd) == 1
+
+
 @pytest.mark.django_db
 def test_ingest_single_run_reuses_existing_run_by_working_directory(tmp_path: Path):
     run_dir = tmp_path / "row_0002"
@@ -4113,3 +4160,142 @@ def test_sync_hpc_jobs_force_reingestion_ingests_remote_scan_endpoints_db(tmp_pa
         name="bond_scan_activation_barrier_eV",
         unit="eV",
     ).exists()
+
+
+@pytest.mark.django_db
+def test_sync_hpc_jobs_resolves_missing_scheduler_snapshots_from_remote_files(tmp_path: Path, settings):
+    settings.REACTION_HUB_REMOTE_CACHE_ROOT = str((tmp_path / "remote_cache").resolve())
+    profile = CalculationSettingsProfile.objects.create(name="sync_missing_snap_profile")
+    workflow = WorkflowDefinition.objects.create(name="sync_missing_snap_wf", code_path="x.py")
+    system = HPCSystem.objects.create(
+        name="sync-missing-snap-trh",
+        scheduler_type="slurm",
+        host="example.org",
+        username="user",
+        is_active=True,
+    )
+
+    now = timezone.now()
+    old_submitted = now - timedelta(hours=2)
+    now_epoch = int(now.timestamp())
+    stale_epoch = int((old_submitted - timedelta(days=1)).timestamp())
+
+    root_done = "/home/user/runs/done"
+    root_timeout = "/home/user/runs/timeout"
+    root_stale = "/home/user/runs/stale"
+    root_cancelled = "/home/user/runs/cancelled"
+    root_deleted = "/home/user/runs/deleted"
+    root_wf_cancelled = "/home/user/runs/wf_cancelled"
+
+    def _make_job(run_name: str, working_dir: str, job_id: str, job_status: str, wf_status: str = "running"):
+        run = WorkflowRun.objects.create(
+            workflow=workflow,
+            run_name=run_name,
+            status=wf_status,
+            working_directory=working_dir,
+            settings_profile=profile,
+            metadata={},
+        )
+        return JobRecord.objects.create(
+            workflow_run=run,
+            hpc_system=system,
+            scheduler_job_id=job_id,
+            job_name=run_name,
+            status=job_status,
+            submitted_at=old_submitted,
+        )
+
+    job_done = _make_job("done", root_done, "1274", JobStatus.PENDING, "initiated")
+    job_timeout = _make_job("timeout", root_timeout, "1260", JobStatus.RUNNING, "running")
+    job_stale = _make_job("stale", root_stale, "1265", JobStatus.RUNNING, "running")
+    job_cancelled = _make_job("cancelled", root_cancelled, "1184", JobStatus.INITIATED, "initiated")
+    job_deleted = _make_job("deleted", root_deleted, "1256", JobStatus.INITIATED, "cancelled")
+    job_wf_cancelled = _make_job("wf_cancelled", root_wf_cancelled, "1185", JobStatus.INITIATED, "cancelled")
+
+    summary_json = json.dumps(
+        {
+            "generated_at_utc": now.isoformat(),
+            "final": {"energy_hartree": -100.0, "energy_eV": -2721.1386245988},
+        }
+    )
+
+    class _FakeNoSacctClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return None
+
+        def query_jobs(self, job_ids: list[str]) -> dict[str, dict]:
+            del job_ids
+            return {}
+
+        def directories_exist(self, remote_paths: list[str]) -> dict[str, bool]:
+            return {path: path != root_deleted for path in remote_paths}
+
+        def file_exists(self, remote_path: str) -> bool:
+            return remote_path == f"{root_done}/reaction_hub_summary.json"
+
+        def read_text(self, remote_path: str) -> str:
+            if remote_path == f"{root_done}/reaction_hub_summary.json":
+                return summary_json
+            raise RuntimeError(f"unexpected read_text: {remote_path}")
+
+        def exec_checked(self, command: str) -> str:
+            lines: list[str] = []
+            if f"{root_done}/" in command:
+                lines.extend(
+                    [
+                        f"FILE|{now_epoch}|{root_done}/reaction_hub_summary.json",
+                        f"FILE|{now_epoch}|{root_done}/slurm-1274.out",
+                        f"FILE|{now_epoch}|{root_done}/workflow.1274.log",
+                        f"__RH_SLURM_TAIL_START__|{root_done}/slurm-1274.out",
+                        "real\t1m10.0s",
+                        "__RH_SLURM_TAIL_END__",
+                    ]
+                )
+            if f"{root_timeout}/" in command:
+                lines.extend(
+                    [
+                        f"FILE|{now_epoch}|{root_timeout}/slurm-1260.out",
+                        f"FILE|{now_epoch}|{root_timeout}/workflow.1260.log",
+                        f"__RH_SLURM_TAIL_START__|{root_timeout}/slurm-1260.out",
+                        "slurmstepd: error: *** JOB 1260 ON node1 CANCELLED AT 2026-08-28T07:01:03 DUE TO TIME LIMIT ***",
+                        "__RH_SLURM_TAIL_END__",
+                    ]
+                )
+            if f"{root_stale}/" in command:
+                lines.extend(
+                    [
+                        f"FILE|{stale_epoch}|{root_stale}/reaction_hub_summary.json",
+                        f"FILE|{now_epoch}|{root_stale}/workflow.1265.log",
+                    ]
+                )
+            return "\n".join(lines)
+
+    sync_summary = sync_hpc_jobs(client_factory=lambda _system: _FakeNoSacctClient())
+    assert sync_summary["updated"] >= 6
+
+    for j in (job_done, job_timeout, job_stale, job_cancelled, job_deleted, job_wf_cancelled):
+        j.refresh_from_db()
+        j.workflow_run.refresh_from_db()
+
+    assert job_done.status == JobStatus.COMPLETED
+    assert job_done.workflow_run.status == "completed"
+    assert ComputedProperty.objects.filter(workflow_run=job_done.workflow_run, name="final_single_point_energy_eV").exists()
+
+    assert job_timeout.status == JobStatus.FAILED
+    assert job_timeout.workflow_run.status == "failed"
+    assert "time limit" in job_timeout.failure_reason.lower()
+
+    assert job_stale.status == JobStatus.FAILED
+    assert job_stale.workflow_run.status == "failed"
+
+    assert job_cancelled.status == JobStatus.CANCELLED
+    assert job_cancelled.workflow_run.status == "failed"
+
+    assert job_deleted.status == JobStatus.DELETED
+    assert job_deleted.workflow_run.status == "cancelled"
+
+    assert job_wf_cancelled.status == JobStatus.CANCELLED
+    assert job_wf_cancelled.workflow_run.status == "cancelled"

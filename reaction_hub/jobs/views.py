@@ -49,6 +49,7 @@ from .geometry import (
 from .filters import JobRecordFilter
 from .models import HPCSystem, JobRecord, JobStatus, JobStatusEvent
 from .submission import (
+    QueueCapacityUnavailable,
     _active_qos_job_count,
     _build_submission_script,
     _build_wrapper_script,
@@ -625,8 +626,7 @@ def _rename_remote_run_for_deletion(job: JobRecord) -> str:
         client.close()
 
 
-class _QueueCapacityUnavailable(RuntimeError):
-    pass
+_QueueCapacityUnavailable = QueueCapacityUnavailable
 
 
 def _restart_cancelled_job_in_place(
@@ -787,7 +787,15 @@ def _restart_cancelled_job_in_place(
                 tasks_per_node=_safe_positive_int(submission_meta.get("tasks_per_node"), default=1),
                 cpus_per_task=_safe_positive_int(submission_meta.get("cpus_per_task"), default=1),
                 al_steps_per_iter=_safe_positive_int(submission_meta.get("al_steps_per_iter"), default=200),
-                max_al_steps_per_iter=submission_meta.get("max_al_steps_per_iter"),
+                max_al_steps_per_iter=(
+                    submission_meta.get("max_al_steps_per_iter")
+                    if submission_meta.get("max_al_steps_per_iter") is not None
+                    else (
+                        getattr(settings, "REACTION_HUB_SUBMIT_MAX_AL_STEPS_PER_ITER_SINGLE_OPTIMISATION", None)
+                        if run_mode == "single_optimisation"
+                        else getattr(settings, "REACTION_HUB_SUBMIT_MAX_AL_STEPS_PER_ITER", None)
+                    )
+                ),
                 scan_config=submission_meta.get("scan_config") or {},
                 single_constraints_config=submission_meta.get("single_constraints_config") or {},
                 charge_transfer_config=submission_meta.get("charge_transfer_config") or {},
@@ -945,12 +953,17 @@ def _restart_cancelled_job_in_place(
             refreshed_submit_script = False
 
         queue_qos = str(submission_meta.get("qos") or "").strip()
-        queue_limit = _submission_queue_limit(queue_qos)
+        queue_partition = str(submission_meta.get("partition") or "").strip()
+        queue_limit = _submission_queue_limit(
+            queue_qos,
+            queue_partition,
+            hpc_key=job.hpc_system.name if job.hpc_system else "",
+        )
         while queue_limit and _active_qos_job_count(
-            client, username=job.hpc_system.username, qos=queue_qos
+            client, username=job.hpc_system.username, qos=queue_qos, partition=queue_partition
         ) >= queue_limit:
             if not wait_for_queue_capacity:
-                raise _QueueCapacityUnavailable(queue_qos)
+                raise _QueueCapacityUnavailable(queue_partition or queue_qos)
             time.sleep(
                 max(
                     1.0,
@@ -4016,6 +4029,33 @@ class JobSubmitView(FormView):
             "reservation": "",
             "walltime": "01:00:00",
         }
+        cirrus_prefill = {
+            "venv_activate_path": getattr(settings, "REACTION_HUB_SUBMIT_CIRRUS_VENV_ACTIVATE_PATH", ""),
+            "pythonpath_entries": "\n".join(getattr(settings, "REACTION_HUB_SUBMIT_CIRRUS_PYTHONPATH", [])),
+            "module_loads": "\n".join(getattr(settings, "REACTION_HUB_SUBMIT_CIRRUS_MODULES", [])),
+            "remote_runs_root": getattr(
+                settings,
+                "REACTION_HUB_SUBMIT_CIRRUS_REMOTE_RUNS_ROOT",
+                "/epccfs/PROJECT/GROUP/user/reaction_hub_runs",
+            ),
+            "scratch_base": getattr(
+                settings,
+                "REACTION_HUB_SUBMIT_CIRRUS_SCRATCH_BASE",
+                "/epccfs/PROJECT/GROUP/$USER/scratch",
+            ),
+            "nodes": "1",
+            "tasks_per_node": "288",
+            "cpus_per_task": "1",
+            "account": getattr(
+                settings,
+                "REACTION_HUB_SUBMIT_CIRRUS_DEFAULT_ACCOUNT",
+                "SLURM_ACCOUNT",
+            ),
+            "partition": "standard",
+            "qos": "standard",
+            "reservation": "",
+            "walltime": "24:00:00",
+        }
         hpc_prefill: dict[str, dict[str, str]] = {}
         for system in form.fields["hpc_system"].queryset:
             prefill: dict[str, str] = {}
@@ -4024,6 +4064,8 @@ class JobSubmitView(FormView):
                 prefill.update(trh408_prefill)
             elif system_key == "falcon":
                 prefill.update(falcon_prefill)
+            elif system_key == "cirrus":
+                prefill.update(cirrus_prefill)
             mace_model_path = self._coadsorbate_mace_model_path_for_system(system.name)
             if mace_model_path:
                 prefill["coadsorbate_mace_model_path"] = mace_model_path

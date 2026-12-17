@@ -151,23 +151,50 @@ class OrcaWorkflowBackend(QMWorkflowBackend):
         copy_initial_gbw(source_dir, target_dir, verbose=verbose)
         return self.resolve_restart_path(target_dir) is not None
 
-    def make_tddft_calculator(self, atoms: Any, **kwargs: Any):
-        if self._tddft_calculator_factory is None:
-            raise RuntimeError("ORCA TDDFT calculator factory was not configured.")
+    def _call_calculator_factory(
+        self,
+        factory: Any,
+        label: str,
+        atoms: Any,
+        *,
+        setting_keys: tuple[str, ...],
+        **kwargs: Any,
+    ):
+        if factory is None:
+            raise RuntimeError(f"ORCA {label} calculator factory was not configured.")
         call_kwargs = dict(kwargs)
-        if "use_tda" not in call_kwargs and "use_tda" in self.settings:
-            call_kwargs["use_tda"] = bool(self.settings["use_tda"])
-        return self._tddft_calculator_factory(atoms, **call_kwargs)
+        for key in setting_keys:
+            if key not in call_kwargs and key in self.settings and self.settings[key] is not None:
+                value = self.settings[key]
+                call_kwargs[key] = bool(value) if key == "use_tda" else value
+        return factory(atoms, **call_kwargs)
+
+    def make_tddft_calculator(self, atoms: Any, **kwargs: Any):
+        return self._call_calculator_factory(
+            self._tddft_calculator_factory,
+            "TDDFT",
+            atoms,
+            setting_keys=("use_tda", "dispersion"),
+            **kwargs,
+        )
 
     def make_dft_calculator(self, atoms: Any, **kwargs: Any):
-        if self._dft_calculator_factory is None:
-            raise RuntimeError("ORCA DFT calculator factory was not configured.")
-        return self._dft_calculator_factory(atoms, **kwargs)
+        return self._call_calculator_factory(
+            self._dft_calculator_factory,
+            "DFT",
+            atoms,
+            setting_keys=("dispersion",),
+            **kwargs,
+        )
 
     def make_dft_force_calculator(self, atoms: Any, **kwargs: Any):
-        if self._dft_force_calculator_factory is None:
-            raise RuntimeError("ORCA DFT force calculator factory was not configured.")
-        return self._dft_force_calculator_factory(atoms, **kwargs)
+        return self._call_calculator_factory(
+            self._dft_force_calculator_factory,
+            "DFT force",
+            atoms,
+            setting_keys=("dispersion",),
+            **kwargs,
+        )
 
     def validate_output(self, output_path: Path, *, warn: bool = True) -> bool:
         return bool(validate_orca_output(output_path, warn=warn))
@@ -220,9 +247,10 @@ class OrcaWorkflowBackend(QMWorkflowBackend):
     def get_ct_info(
         self,
         scan_dir: Path,
-        fragments: dict[str, str],
+        fragments: dict[str, str] | None,
         *,
         min_oscillator_strength: float,
+        keep_states: set[int] | None = None,
     ):
         from cats.orca.tddft.ct import get_ct_info
 
@@ -230,6 +258,7 @@ class OrcaWorkflowBackend(QMWorkflowBackend):
             scan_dir,
             fragments,
             min_oscillator_strength=min_oscillator_strength,
+            keep_states=keep_states,
         )
 
     def pick_iroot(self, transition_table, **kwargs: Any):

@@ -97,7 +97,7 @@ def parse_nto_eigenvalue_blocks(log_path: str | Path) -> dict[str, dict[str, obj
     return {"restricted": {"values": values, "total": float(match.group(1)) if match else sum(values)}} if values else {}
 
 
-def select_nto_pairs(log_path, hole_selector="h", *, max_pairs=1, target_coverage=0.8, hard_cap=10):
+def select_nto_pairs(log_path, hole_selector="h", *, max_pairs=1, target_coverage=0.8, hard_cap=10, min_weight: float | None = None):
     """Select fewest leading NTO pairs reaching target coverage (minimum 80%).
 
     If max_pairs is specified but cumulative coverage is still below target_coverage,
@@ -120,10 +120,13 @@ def select_nto_pairs(log_path, hole_selector="h", *, max_pairs=1, target_coverag
     selected, cumulative = [], 0.0
     cap = max(int(max_pairs) if max_pairs is not None else 1, int(hard_cap))
     for idx, row in enumerate(entries, start=1):
+        frac = (row["weight"] / total) if total else row["weight"]
+        if min_weight is not None and idx > 1 and frac < float(min_weight):
+            break
         cumulative += row["weight"]
         coverage = cumulative / total if total else 0.0
         selected.append({**row, "cumulative_coverage": coverage})
-        if total and coverage >= float(target_coverage):
+        if min_weight is None and total and coverage >= float(target_coverage):
             break
         if idx >= cap:
             break
@@ -171,6 +174,7 @@ def nto_routine(
     particle_selector: str = "l",
     max_pairs: int = 1,
     target_coverage: float = 0.8,
+    min_pair_weight: float | None = None,
     runner: Callable[[str, str], object] = run_multiwfn,
 ) -> dict[str, object]:
     """Generate the NTO wavefunction and dominant hole/particle cube files.
@@ -205,8 +209,8 @@ def nto_routine(
         raise RuntimeError(f"Multiwfn did not create {nto_path}")
 
     pairs = (
-        select_nto_pairs(nto_log, hole_selector, max_pairs=max_pairs, target_coverage=target_coverage)
-        if nto_log.is_file() and int(max_pairs) > 1
+        select_nto_pairs(nto_log, hole_selector, max_pairs=max_pairs, target_coverage=target_coverage, min_weight=min_pair_weight)
+        if nto_log.is_file() and (int(max_pairs) > 1 or min_pair_weight is not None)
         else []
     )
     if not pairs:

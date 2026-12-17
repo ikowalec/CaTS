@@ -95,6 +95,13 @@ IROOT_INTENSITY_REFERENCE_WINDOW_NM = 200.0
 IROOT_MIN_TRANSITION_OVERLAP = 0.05
 IROOT_MIN_CT_SIMILARITY = 0.15
 
+
+def _effective_iroot_weights(
+    weights: dict[str, float],
+    fragments: dict[str, str] | None,
+) -> dict[str, float]:
+    return weights if fragments else {**weights, "ct": 0.0}
+
 CLUSTER_SYMBOLS = ("Cu", "Au")
 # Non-metal + metalloid atomic numbers. Any other real element is treated as
 # metal-like for distortion-energy eligibility checks.
@@ -156,7 +163,8 @@ REACTION_HUB_CLUSTER_TDDFT_SPECTRUM_CSV = "cluster_tddft_spectrum.csv"
 REACTION_HUB_INTERACTION_DIFFERENCE_SPECTRUM_PNG = "cluster_adsorbate_difference_spectrum.png"
 REACTION_HUB_INTERACTION_DIFFERENCE_SPECTRUM_CSV = "cluster_adsorbate_difference_spectrum.csv"
 REACTION_HUB_REPLOT_ONLY_ENV = "REACTION_HUB_REPLOT_ONLY"
-MAX_ADSORBATE_SINGLE_POINT_RANKS = 1
+MAX_SMALL_ADSORBATE_SINGLE_POINT_RANKS = 8
+MAX_LARGE_ADSORBATE_SINGLE_POINT_RANKS = 72
 # Soft continuation cycles allow further optimisation when the AL step budget
 # for a single pass is exhausted without hard failure.
 MAX_ITERATION_SOFT_CONTINUATIONS = 64
@@ -548,8 +556,9 @@ def _record_soft_iteration_continuation(
 def _soft_continuation_status_text(
     *,
     cycle: int,
+    single_opt: bool = False,
 ) -> str:
-    return f"cycle {cycle}/{MAX_ITERATION_SOFT_CONTINUATIONS}"
+    return f"step {cycle}" if single_opt else f"cycle {cycle}/{MAX_ITERATION_SOFT_CONTINUATIONS}"
 
 
 def _scan_log_by_iteration(scan_log_path: Path) -> dict[int, dict[str, str]]:
@@ -943,7 +952,7 @@ def export_scan_endpoints_db(
 def _build_metal_basis_block(atoms) -> list[str]:
     atomic_numbers = set(atoms.get_atomic_numbers())
     basis_lines: list[str] = []
-    for atomic_number in (79, 29):
+    for atomic_number in (79, 29, 22):
         if atomic_number in atomic_numbers:
             basis_lines.extend(
                 [
@@ -987,6 +996,30 @@ def _normalize_xc_functional(xc_functional: str) -> str:
             "Unsupported xc_functional. Choose 'pbe0' or 'cam-b3lyp'."
         )
     return resolved
+
+
+_ORCA_DISPERSION_KEYWORDS: dict[str, str] = {
+    "d2": "D2",
+    "d3": "D3",
+    "d3bj": "D3BJ",
+    "d3zero": "D3ZERO",
+    "d30": "D3ZERO",
+    "d4": "D4",
+}
+
+
+def _resolve_dispersion_keyword(dispersion: str | None) -> str | None:
+    if dispersion is None:
+        return None
+    text = str(dispersion).strip()
+    if not text:
+        return None
+    lowered = text.lower()
+    if lowered in {"none", "off", "false", "0", "no"}:
+        return None
+    if lowered in _ORCA_DISPERSION_KEYWORDS:
+        return _ORCA_DISPERSION_KEYWORDS[lowered]
+    raise ValueError(f"Unsupported ORCA dispersion setting: {dispersion!r}")
 
 
 def _resolve_solvation_keyword(solvent: str | None) -> str | None:
@@ -1061,6 +1094,7 @@ def get_orca_tddft_calculator(
     basis_keyword: str = DEFAULT_BASIS_KEYWORD,
     xc_functional: str = DEFAULT_XC_FUNCTIONAL,
     solvent: str | None = DEFAULT_SOLVENT,
+    dispersion: str | None = None,
     spin_multiplicity: int | None = None,
     system_charge: int = 0,
     use_tda: bool = True,
@@ -1106,6 +1140,9 @@ def get_orca_tddft_calculator(
         "scf_convergence_strategy": "SlowConv",
         "restart": "MOREAD" if restart_gbw is not None else "",
     }
+    dispersion_keyword = _resolve_dispersion_keyword(dispersion)
+    if dispersion_keyword is not None:
+        header_kwargs["dispersion"] = dispersion_keyword
     if solvation_keyword is not None:
         header_kwargs["solvation"] = solvation_keyword
     orcasimpleinput = get_orca_input_header(**header_kwargs)
@@ -1136,6 +1173,7 @@ def get_orca_dft_calculator(
     basis_keyword: str = DEFAULT_BASIS_KEYWORD,
     xc_functional: str = DEFAULT_XC_FUNCTIONAL,
     solvent: str | None = DEFAULT_SOLVENT,
+    dispersion: str | None = None,
     spin_multiplicity: int | None = None,
     system_charge: int = 0,
 ):
@@ -1143,6 +1181,7 @@ def get_orca_dft_calculator(
     header_basis_set, basis_block = _resolve_basis_settings(atoms, basis_keyword)
     xc_keyword = _normalize_xc_functional(xc_functional)
     solvation_keyword = _resolve_solvation_keyword(solvent)
+    dispersion_keyword = _resolve_dispersion_keyword(dispersion)
     restart_gbw = _resolve_restart_gbw_name(directory)
     header_kwargs = {
         "xc": xc_keyword,
@@ -1155,6 +1194,8 @@ def get_orca_dft_calculator(
         "scf_convergence_strategy": "SlowConv",
         "restart": "MOREAD" if restart_gbw is not None else "",
     }
+    if dispersion_keyword is not None:
+        header_kwargs["dispersion"] = dispersion_keyword
     if solvation_keyword is not None:
         header_kwargs["solvation"] = solvation_keyword
     if "opt" in task.lower():
@@ -1195,6 +1236,7 @@ def get_orca_dft_engrad_calculator(
     basis_keyword: str = DEFAULT_BASIS_KEYWORD,
     xc_functional: str = DEFAULT_XC_FUNCTIONAL,
     solvent: str | None = DEFAULT_SOLVENT,
+    dispersion: str | None = None,
     spin_multiplicity: int | None = None,
     system_charge: int = 0,
 ):
@@ -1211,6 +1253,7 @@ def get_orca_dft_engrad_calculator(
         basis_keyword=basis_keyword,
         xc_functional=xc_functional,
         solvent=solvent,
+        dispersion=dispersion,
         spin_multiplicity=spin_multiplicity,
         system_charge=system_charge,
     )
@@ -1319,6 +1362,7 @@ def ensure_initial_dft_converged_atoms(
                 basis_keyword=basis_keyword,
                 xc_functional=xc_functional,
                 solvent=solvent,
+                dispersion=workflow_backend.settings.get("dispersion"),
                 spin_multiplicity=spin_multiplicity,
             )
         else:
@@ -1420,7 +1464,7 @@ def ensure_initial_dft_converged_atoms(
         shared_training_path=training_path,
         state_dir=al_dir,
         use_restart=is_valid_trainingset(training_path),
-        steps_per_call=al_steps_per_call,
+        steps_per_call=1,
         optimize_to_convergence=True,
         max_steps=max_steps,
         max_unc=AL_PREDICTION_MAX_UNC,
@@ -1539,7 +1583,12 @@ def _format_fragment_indices(indices: list[int]) -> str:
     return ", ".join(ranges)
 
 
-def build_fragments(atoms, cluster_symbols: tuple[str, ...] = CLUSTER_SYMBOLS) -> dict[str, str]:
+def build_fragments(
+    atoms,
+    cluster_symbols: tuple[str, ...] = CLUSTER_SYMBOLS,
+    *,
+    allow_empty: bool = False,
+) -> dict[str, str]:
     cluster: list[int] = []
     others: list[int] = []
     for atom in atoms:
@@ -1551,6 +1600,8 @@ def build_fragments(atoms, cluster_symbols: tuple[str, ...] = CLUSTER_SYMBOLS) -
     if not cluster:
         raise ValueError(f"No cluster atoms found for fragment 1 (symbols={cluster_symbols}).")
     if not others:
+        if allow_empty:
+            return {}
         raise ValueError("No non-cluster atoms found for fragment 2.")
     return {
         "1": _format_fragment_indices(cluster),
@@ -1747,7 +1798,12 @@ def _run_final_cluster_single_point(
     payload["adsorbate_indices_1based"] = [int(idx) + 1 for idx in adsorbate_indices]
 
     adsorbate_atoms = final_atoms[adsorbate_indices].copy()
-    adsorbate_cpus = max(1, min(int(cpus), MAX_ADSORBATE_SINGLE_POINT_RANKS))
+    adsorbate_rank_cap = (
+        MAX_SMALL_ADSORBATE_SINGLE_POINT_RANKS
+        if len(adsorbate_atoms) < 10
+        else MAX_LARGE_ADSORBATE_SINGLE_POINT_RANKS
+    )
+    adsorbate_cpus = max(1, min(int(cpus), adsorbate_rank_cap))
     adsorbate_payload = _run_isolated_single_point(
         fragment_atoms=adsorbate_atoms,
         sp_dir=final_opt_dir / REACTION_HUB_FINAL_ADSORBATE_SP_DIRNAME,
@@ -2503,8 +2559,6 @@ def _resolve_tddft_postprocess_choice(
     workflow_backend: QMWorkflowBackend | None = None,
 ) -> IRootCandidate | None:
     backend = _workflow_backend_or_default(workflow_backend)
-    if not fragments:
-        return None
     try:
         df = backend.get_ct_info(
             scan_dir,
@@ -2529,7 +2583,7 @@ def _resolve_tddft_postprocess_choice(
                 target_wavelength_nm=target_wavelength_nm,
                 previous_choice=previous_choice,
                 previous_state=previous_state,
-                score_weights=score_weights,
+                score_weights=_effective_iroot_weights(score_weights, fragments),
                 wavelength_sigma_nm=IROOT_WAVELENGTH_SIGMA_NM,
                 similarity_sigma_nm=IROOT_SIMILARITY_SIGMA_NM,
                 similarity_sigma_ct=IROOT_SIMILARITY_SIGMA_CT,
@@ -2539,7 +2593,9 @@ def _resolve_tddft_postprocess_choice(
                 min_transition_overlap=(
                     IROOT_MIN_TRANSITION_OVERLAP if enforce_overlap else 0.0
                 ),
-                min_ct_similarity=IROOT_MIN_CT_SIMILARITY if enforce_overlap else 0.0,
+                min_ct_similarity=(
+                    IROOT_MIN_CT_SIMILARITY if (enforce_overlap and fragments) else 0.0
+                ),
                 require_transition_overlap=enforce_overlap,
                 state_vectors=backend.extract_state_transition_vectors(
                     backend.output_path(scan_dir)
@@ -4033,7 +4089,7 @@ def _run_dft_only_endpoint_scans(
             scan_dir,
             target_wavelength_nm=target_wavelength_nm,
             fragments=fragments,
-            score_weights=IROOT_SCORE_WEIGHTS,
+            score_weights=_effective_iroot_weights(IROOT_SCORE_WEIGHTS, fragments),
             wavelength_sigma_nm=IROOT_WAVELENGTH_SIGMA_NM,
             similarity_sigma_nm=IROOT_SIMILARITY_SIGMA_NM,
             similarity_sigma_ct=IROOT_SIMILARITY_SIGMA_CT,
@@ -4090,7 +4146,7 @@ def _run_dft_only_endpoint_scans(
             scan_choice, _ = workflow_backend.pick_iroot(
                 df,
                 target_wavelength_nm=target_wavelength_nm,
-                score_weights=IROOT_SCORE_WEIGHTS,
+                score_weights=_effective_iroot_weights(IROOT_SCORE_WEIGHTS, fragments),
                 wavelength_sigma_nm=IROOT_WAVELENGTH_SIGMA_NM,
                 similarity_sigma_nm=IROOT_SIMILARITY_SIGMA_NM,
                 similarity_sigma_ct=IROOT_SIMILARITY_SIGMA_CT,
@@ -4748,7 +4804,7 @@ def run_workflow(
         )
     fragments: dict[str, str] = {}
     if require_fragments:
-        fragments = build_fragments(atoms)
+        fragments = build_fragments(atoms, allow_empty=(not bond_scan.enabled))
     if bond_scan.enabled:
         bond_pair = resolve_bond_indices(atoms, bond_scan)
     if bond_scan.enabled and bond_pair is not None:
@@ -4932,7 +4988,7 @@ def run_workflow(
                     scan_dir,
                     target_wavelength_nm=target_wavelength_nm,
                     fragments=fragments,
-                    score_weights=IROOT_SCORE_WEIGHTS,
+                    score_weights=_effective_iroot_weights(IROOT_SCORE_WEIGHTS, fragments),
                     wavelength_sigma_nm=IROOT_WAVELENGTH_SIGMA_NM,
                     similarity_sigma_nm=IROOT_SIMILARITY_SIGMA_NM,
                     similarity_sigma_ct=IROOT_SIMILARITY_SIGMA_CT,
@@ -5014,11 +5070,12 @@ def run_workflow(
                     initial_scan,
                     fragments,
                     min_oscillator_strength=IROOT_MIN_OSCILLATOR_STRENGTH,
+                    keep_states={int(initial_iroot)} if initial_iroot is not None else None,
                 )
                 active_choice, scored_choices = workflow_backend.pick_iroot(
                     df,
                     target_wavelength_nm=target_wavelength_nm,
-                    score_weights=IROOT_SCORE_WEIGHTS,
+                    score_weights=_effective_iroot_weights(IROOT_SCORE_WEIGHTS, fragments),
                     wavelength_sigma_nm=IROOT_WAVELENGTH_SIGMA_NM,
                     similarity_sigma_nm=IROOT_SIMILARITY_SIGMA_NM,
                     similarity_sigma_ct=IROOT_SIMILARITY_SIGMA_CT,
@@ -5109,8 +5166,10 @@ def run_workflow(
                 iter0_context = ProxyContext(
                     target_wavelength_nm=target_wavelength_nm,
                     fragments=fragments,
-                    initial_score_weights=IROOT_SCORE_WEIGHTS,
-                    followup_score_weights=IROOT_FOLLOWUP_SCORE_WEIGHTS,
+                    initial_score_weights=_effective_iroot_weights(IROOT_SCORE_WEIGHTS, fragments),
+                    followup_score_weights=_effective_iroot_weights(
+                        IROOT_FOLLOWUP_SCORE_WEIGHTS, fragments
+                    ),
                     min_oscillator_strength=IROOT_MIN_OSCILLATOR_STRENGTH,
                     wavelength_sigma_nm=IROOT_WAVELENGTH_SIGMA_NM,
                     similarity_sigma_nm=IROOT_SIMILARITY_SIGMA_NM,
@@ -5119,7 +5178,7 @@ def run_workflow(
                     min_relative_intensity=IROOT_FOLLOWUP_MIN_RELATIVE_INTENSITY,
                     intensity_reference_window_nm=IROOT_INTENSITY_REFERENCE_WINDOW_NM,
                     min_transition_overlap=IROOT_MIN_TRANSITION_OVERLAP,
-                    min_ct_similarity=IROOT_MIN_CT_SIMILARITY,
+                    min_ct_similarity=IROOT_MIN_CT_SIMILARITY if fragments else 0.0,
                     nroots=tddft_scan_nroots,
                 )
                 iter0_calc = ScanThenEngradProxy(
@@ -5221,7 +5280,7 @@ def run_workflow(
         _copy_constraints_between_atoms(atoms, recovered_atoms)
         atoms = recovered_atoms
         if require_fragments:
-            fragments = build_fragments(atoms)
+            fragments = build_fragments(atoms, allow_empty=(not bond_scan.enabled))
         reapply_bond_constraints(atoms, bond_scan, bond_pair)
         if not dft_only:
             try:
@@ -5235,10 +5294,9 @@ def run_workflow(
             prev_state = workflow_backend.get_followed_state(recovered_out)
             if prev_state is None:
                 print(f"Warning: No IROOT found in {recovered_out}; continuity may be reduced.")
-            recover_score_weights = (
-                IROOT_FOLLOWUP_SCORE_WEIGHTS
-                if prev_state is not None
-                else IROOT_SCORE_WEIGHTS
+            recover_score_weights = _effective_iroot_weights(
+                IROOT_FOLLOWUP_SCORE_WEIGHTS if prev_state is not None else IROOT_SCORE_WEIGHTS,
+                fragments,
             )
             enforce_overlap = prev_state is not None
             active_choice, _ = workflow_backend.pick_iroot(
@@ -5254,7 +5312,9 @@ def run_workflow(
                 min_relative_intensity=IROOT_FOLLOWUP_MIN_RELATIVE_INTENSITY,
                 intensity_reference_window_nm=IROOT_INTENSITY_REFERENCE_WINDOW_NM,
                 min_transition_overlap=IROOT_MIN_TRANSITION_OVERLAP if enforce_overlap else 0.0,
-                min_ct_similarity=IROOT_MIN_CT_SIMILARITY if enforce_overlap else 0.0,
+                min_ct_similarity=(
+                    IROOT_MIN_CT_SIMILARITY if (enforce_overlap and fragments) else 0.0
+                ),
                 require_transition_overlap=enforce_overlap,
                 state_vectors=workflow_backend.extract_state_transition_vectors(recovered_out),
             )
@@ -5367,6 +5427,7 @@ def run_workflow(
             raise RuntimeError("Missing active IROOT selection before entering iteration.")
 
         iteration_max_steps: int | None = max_steps if optimize_to_convergence else al_steps_per_iter
+        iter_prefix = f"Iteration {i}" if bond_scan.enabled else "Optimisation"
         if iteration_max_steps is not None and iteration_max_steps <= 0:
             raise ValueError("Number of local AL steps must be positive.")
         al_dir = dirs.opt_dir / "active_learning"
@@ -5567,8 +5628,10 @@ def run_workflow(
                 context = ProxyContext(
                     target_wavelength_nm=target_wavelength_nm,
                     fragments=fragments,
-                    initial_score_weights=IROOT_SCORE_WEIGHTS,
-                    followup_score_weights=IROOT_FOLLOWUP_SCORE_WEIGHTS,
+                    initial_score_weights=_effective_iroot_weights(IROOT_SCORE_WEIGHTS, fragments),
+                    followup_score_weights=_effective_iroot_weights(
+                        IROOT_FOLLOWUP_SCORE_WEIGHTS, fragments
+                    ),
                     min_oscillator_strength=IROOT_MIN_OSCILLATOR_STRENGTH,
                     wavelength_sigma_nm=IROOT_WAVELENGTH_SIGMA_NM,
                     similarity_sigma_nm=IROOT_SIMILARITY_SIGMA_NM,
@@ -5577,7 +5640,7 @@ def run_workflow(
                     min_relative_intensity=IROOT_FOLLOWUP_MIN_RELATIVE_INTENSITY,
                     intensity_reference_window_nm=IROOT_INTENSITY_REFERENCE_WINDOW_NM,
                     min_transition_overlap=IROOT_MIN_TRANSITION_OVERLAP,
-                    min_ct_similarity=IROOT_MIN_CT_SIMILARITY,
+                    min_ct_similarity=IROOT_MIN_CT_SIMILARITY if fragments else 0.0,
                     nroots=tddft_scan_nroots,
                 )
                 proxy_calc = ScanThenEngradProxy(
@@ -5629,8 +5692,8 @@ def run_workflow(
                             iteration=i,
                         )
                         print(
-                            f"Iteration {i}: {exc} Continuing active learning "
-                            f"({_soft_continuation_status_text(cycle=soft_cycle)})."
+                            f"{iter_prefix}: {exc} Continuing active learning "
+                            f"({_soft_continuation_status_text(cycle=soft_cycle, single_opt=not bond_scan.enabled)})."
                         )
                     else:
                         iteration_last_error[i] = str(exc)
@@ -5797,10 +5860,6 @@ def run_workflow(
                     if optimize_to_convergence
                     else int(iteration_max_steps)
                 )
-                if optimize_to_convergence and not bond_scan.enabled:
-                    # Single DFT-only optimisation: check convergence after each AL step
-                    # to avoid unnecessary extra evaluations once fmax is reached.
-                    dft_steps_per_call = 1
                 try:
                     atoms = active_learning_step(
                         atoms,
@@ -5827,8 +5886,8 @@ def run_workflow(
                             iteration=i,
                         )
                         print(
-                            f"Iteration {i}: {exc} Continuing active learning "
-                            f"({_soft_continuation_status_text(cycle=soft_cycle)})."
+                            f"{iter_prefix}: {exc} Continuing active learning "
+                            f"({_soft_continuation_status_text(cycle=soft_cycle, single_opt=not bond_scan.enabled)})."
                         )
                     else:
                         iteration_last_error[i] = str(exc)
@@ -5972,9 +6031,16 @@ def run_workflow(
                     iteration_soft_continuations=iteration_soft_continuations,
                     iteration=i,
                 )
+                energy_text = ""
+                try:
+                    energy_val = float(atoms.get_potential_energy())
+                    if isfinite(energy_val):
+                        energy_text = f"E={energy_val:.6f} eV; "
+                except Exception:
+                    energy_text = ""
                 print(
-                    f"Iteration {i}: geometry not converged; {force_status}. "
-                    f"Continuing active learning ({_soft_continuation_status_text(cycle=soft_cycle)})."
+                    f"{iter_prefix}: geometry not converged; {energy_text}{force_status}. "
+                    f"Continuing active learning ({_soft_continuation_status_text(cycle=soft_cycle, single_opt=not bond_scan.enabled)})."
                 )
                 continue
         if not dft_only:

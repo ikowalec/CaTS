@@ -38,7 +38,11 @@ class SingleFlightTask(Task):
         broker = _singleflight_redis()
         if not broker.set(key, task_id, nx=True, ex=self.lock_seconds):
             existing_id = broker.get(key)
-            return self.AsyncResult(existing_id.decode() if existing_id else task_id)
+            existing_text = existing_id.decode() if isinstance(existing_id, bytes) else (existing_id or "")
+            if existing_text != str(task_id):
+                return self.AsyncResult(existing_text or task_id)
+            if hasattr(broker, "expire"):
+                broker.expire(key, self.lock_seconds)
         try:
             return super().apply_async(args=args, kwargs=kwargs, task_id=task_id, **options)
         except Exception:

@@ -1587,6 +1587,7 @@ def grow_alloy_nanocluster_by_atom_addition(
     *,
     add_symbols: list[str],
     n_additions: int,
+    addition_sequence: list[str] | None = None,
     output_root: str | Path = "scratch/alloy_nanocluster_growth",
     keep_per_composition: int = 10,
     min_per_composition: int = 1,
@@ -1628,6 +1629,10 @@ def grow_alloy_nanocluster_by_atom_addition(
     add_symbols = [str(symbol).strip() for symbol in add_symbols if str(symbol).strip()]
     if not add_symbols:
         raise ValueError("add_symbols is required.")
+    if addition_sequence is not None:
+        addition_sequence = [str(symbol).strip() for symbol in addition_sequence if str(symbol).strip()]
+        if not addition_sequence:
+            raise ValueError("addition_sequence must be non-empty when provided.")
     if int(keep_per_composition) <= 0:
         raise ValueError("keep_per_composition must be positive.")
     if mace_default_dtype not in {"float32", "float64"}:
@@ -1925,8 +1930,13 @@ def grow_alloy_nanocluster_by_atom_addition(
                 candidates = _gas_atom_candidates(add_symbols, reference_energies_eV)
             else:
                 candidates = []
+                step_symbols = (
+                    [addition_sequence[(generation - 1) % len(addition_sequence)]]
+                    if addition_sequence is not None
+                    else add_symbols
+                )
                 for parent_id, parent in enumerate(parents, start=1):
-                    for symbol in add_symbols:
+                    for symbol in step_symbols:
                         candidates.extend(
                             _candidate_structures(
                                 parent,

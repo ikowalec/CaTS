@@ -1,5 +1,8 @@
 # Operational Invariants (STRICT)
 
+## Agent Glossary (FIRST GO-TO)
+- Read `GLOSSARY.md` immediately after `GEMINI.md` whenever a prompt mentions workflows, jobs, analysis, ingestion, MACE, or rendering; use its listed entry point and resolve missing DB IDs locally before asking.
+
 ## Ponytail Mode (STRICT INVARIANT)
 - **Active on every response**. Zero drift allowed.
 - Lazy senior developer mode: YAGNI, standard library/native features first, minimal diffs, reuse existing functions/DB models before writing new abstractions.

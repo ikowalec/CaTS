@@ -164,7 +164,7 @@ def _ensure_submit_workflow_definitions() -> None:
 
 
 def _ensure_submit_hpc_systems() -> None:
-    for system_name, default_host in (("TRH408", "trh408"), ("FALCON", "falcon")):
+    for system_name, default_host in (("TRH408", "trh408"), ("FALCON", "falcon"), ("CIRRUS", "cirrus.example.invalid")):
         host = str(getattr(settings, f"REACTION_HUB_SUBMIT_{system_name}_HOST", default_host) or default_host).strip() or default_host
         port = int(getattr(settings, f"REACTION_HUB_SUBMIT_{system_name}_PORT", 22) or 22)
         username = str(getattr(settings, f"REACTION_HUB_SUBMIT_{system_name}_USERNAME", "") or "").strip()

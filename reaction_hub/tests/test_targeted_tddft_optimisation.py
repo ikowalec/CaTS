@@ -39,7 +39,12 @@ def test_ts_linked_path_payload_and_wrapper():
 def test_ground_ts_path_supplies_valid_fragments(monkeypatch):
     profile = CalculationSettingsProfile.objects.create(name="ts-path")
     workflow = WorkflowDefinition.objects.create(name="ts-path", code_path="x.py")
-    source = WorkflowRun.objects.create(workflow=workflow, settings_profile=profile, run_name="CuCO")
+    source = WorkflowRun.objects.create(
+        workflow=workflow,
+        settings_profile=profile,
+        run_name="CuCO",
+        working_directory="/tmp/cuco",
+    )
     ComputedProperty.objects.create(workflow_run=source, name="final_structure_snapshot",
         metadata={"symbols": ["Cu", "C", "O"], "positions_A": [[0, 0, 0], [1, 0, 0], [2, 0, 0]]})
     HPCSystem.objects.create(name="FALCON", host="example.org", username="user")
@@ -100,7 +105,7 @@ def test_targeted_tddft_optimisation_with_reservation(monkeypatch):
         name="final_structure_snapshot",
         metadata={"symbols": ["Au", "O", "O"], "positions_A": [[0, 0, 0], [1, 0, 0], [2, 0, 0]]},
     )
-    HPCSystem.objects.create(name="FALCON", host="example.org", username="user")
+    HPCSystem.objects.create(name="TRH408", host="example.org", username="user")
     captured = []
     monkeypatch.setattr(
         "jobs.submission.submit_slurm_workflow_run",
@@ -115,6 +120,7 @@ def test_targeted_tddft_optimisation_with_reservation(monkeypatch):
             "target_wavelength_nm": 560.1,
             "nroots": 20,
             "iroot": 6,
+            "hpc_name": "TRH408",
             "reservation": "SLURM_ACCOUNT_RES_4",
         },
     )
@@ -261,3 +267,62 @@ def test_active_learning_neb_wrapper_honours_tddft_dimer():
     assert 'backend="tddft"' in script or "backend='tddft'" in script
     assert "initial_iroot=5" in script
     assert "tddft_scan_nroots=50" in script
+
+
+@pytest.mark.django_db
+def test_dft_optimisation_respects_htc_rome_partition_and_retry_classification(monkeypatch):
+    from celery.exceptions import Retry
+    from jobs.submission import QueueCapacityUnavailable
+
+    profile = CalculationSettingsProfile.objects.create(
+        name="dft-opt-rome", basis_set="LANL2DZ", xc_functional="CAM-B3LYP"
+    )
+    workflow = WorkflowDefinition.objects.create(name="dft-opt-rome", code_path="x.py")
+    source = WorkflowRun.objects.create(workflow=workflow, settings_profile=profile, run_name="Au20_NO2")
+    ComputedProperty.objects.create(
+        workflow_run=source,
+        name="final_structure_snapshot",
+        metadata={"symbols": ["Au", "N", "O"], "positions_A": [[0, 0, 0], [1, 0, 0], [2, 0, 0]]},
+    )
+    HPCSystem.objects.create(name="FALCON", host="example.org", username="user")
+    captured = []
+    monkeypatch.setattr(
+        "jobs.submission.submit_slurm_workflow_run",
+        lambda **kwargs: captured.append(kwargs)
+        or SimpleNamespace(workflow_run_id=61, job_record_id=62, scheduler_job_id="63"),
+    )
+
+    clean = tasks._validate_analysis_request(
+        "dft_optimisation",
+        {"source_run_id": source.pk, "partition": "htc_rome", "slurm_memory": "96G"},
+    )
+    result = tasks._submit_dft_optimisation(**clean)
+    assert result["scheduler_job_id"] == "63"
+    assert (captured[0]["partition"], captured[0]["tasks_per_node"], captured[0]["slurm_memory"]) == (
+        "htc_rome",
+        32,
+        "96G",
+    )
+
+    assert tasks._is_retryable_submission_error(QueueCapacityUnavailable("htc_genoa")) is True
+    assert tasks._is_retryable_submission_error(RuntimeError("Connection closed by 172.23.14.12 port 22")) is True
+    assert (
+        tasks._is_retryable_submission_error(
+            RuntimeError(
+                "Remote command failed (255).\n"
+                "Command: if [ -e /x ]; then echo 'Run directory already exists' >&2; exit 32; fi\n"
+                "Remote output:\nConnection closed by 172.23.14.12 port 22"
+            )
+        )
+        is True
+    )
+    assert tasks._is_retryable_submission_error(RuntimeError("Permission denied (publickey)")) is False
+    assert tasks._is_retryable_submission_error(RuntimeError("Run directory already exists")) is False
+    assert tasks._is_retryable_submission_error(RuntimeError("Remote command failed (32): Run directory already exists")) is False
+
+    with pytest.raises(Retry):
+        tasks._maybe_retry_analysis_request(
+            QueueCapacityUnavailable("htc_genoa"),
+            operation="dft_optimisation",
+            payload={"source_run_id": source.pk},
+        )

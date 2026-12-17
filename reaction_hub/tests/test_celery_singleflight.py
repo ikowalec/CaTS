@@ -40,6 +40,9 @@ def test_singleflight_returns_existing_task_until_completion(monkeypatch):
 
     assert submitted == [first]
     assert duplicate.id == first
+    retried = task.apply_async(kwargs={}, task_id=first)
+    assert len(submitted) == 2
+    assert retried == first
     task.after_return("SUCCESS", None, first, (), {}, None)
     task.apply_async(kwargs={})
-    assert len(submitted) == 2
+    assert len(submitted) == 3

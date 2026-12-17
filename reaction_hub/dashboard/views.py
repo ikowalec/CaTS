@@ -275,11 +275,10 @@ class DashboardView(TemplateView):
 
 def sync_hpc_jobs_view(request):
     try:
-        from ingest.services import sync_hpc_jobs
-        summary = sync_hpc_jobs()
-        checked = summary.get("checked", 0)
-        updated = summary.get("updated", 0)
-        messages.success(request, f"HPC jobs synced successfully! Checked {checked} jobs, updated {updated}.")
+        from jobs.tasks import sync_hpc_jobs_task
+
+        task = sync_hpc_jobs_task.delay()
+        messages.success(request, f"HPC job sync queued as Celery task {task.id}.")
     except Exception as exc:
         messages.error(request, f"HPC sync error: {exc}")
     return HttpResponseRedirect(reverse("dashboard-home"))

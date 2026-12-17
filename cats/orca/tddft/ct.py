@@ -94,42 +94,68 @@ def extract_state_transition_vectors(
     return {state: vec for state, vec in vectors.items() if vec}
 
 
+def _parse_orca_tddft_absorption_df(orca_out: Path):
+    import pandas as pd
+    from cats.orca.routines.orca_uv_extractor import extract_uv_transitions
+
+    transitions = extract_uv_transitions(str(orca_out))
+    intensities = list(transitions.intensities)
+    if transitions.wavelengths_nm is not None and len(transitions.wavelengths_nm) == len(intensities):
+        wavelengths = [float(w) for w in transitions.wavelengths_nm]
+    else:
+        wavelengths = [1.0e7 / float(wn) for wn in transitions.wavenumbers_cm]
+    return pd.DataFrame(
+        {
+            "state": list(range(1, len(intensities) + 1)),
+            "nm": wavelengths,
+            "f": [float(f) for f in intensities],
+        }
+    )
+
+
 def get_ct_info(
     scan_dir: Path,
-    fragments: dict[str, str],
+    fragments: dict[str, str] | None,
     *,
     min_oscillator_strength: float = 0.005,
+    keep_states: set[int] | None = None,
 ):
-    parent_dir = Path.cwd()
-    os.chdir(scan_dir)
-    os.environ["OMP_STACKSIZE"] = "1500M"
-    try:
-        if not Path("orca.out").exists():
-            raise FileNotFoundError(f"Missing orca.out in {scan_dir}")
-        orcadir = os.environ.get("ORCADIR")
-        if not orcadir:
-            conv = shutil.which("orca_2mkl")
-            if conv:
-                orcadir = str(Path(conv).parent)
-        if not orcadir:
-            raise RuntimeError("ORCADIR is not set and orca_2mkl not found on PATH; cannot run orca_2mkl.")
-        exit_code = os.system(f"{orcadir}/orca_2mkl orca -molden")
-        if exit_code != 0:
-            raise RuntimeError(f"orca_2mkl failed with exit code {exit_code}.")
-        if not Path("orca.molden.input").exists():
-            raise FileNotFoundError(f"Missing orca.molden.input in {scan_dir}")
-        get_full_ct_spectrum("orca.out", "orca.molden.input", fragments=fragments)
-        if not Path("IFCTmajor.txt").exists():
-            raise FileNotFoundError(f"Missing IFCTmajor.txt in {scan_dir}")
-        df = parse_ifct("IFCTmajor.txt", wide=True)
-    finally:
-        if "OMP_STACKSIZE" in os.environ:
-            del os.environ["OMP_STACKSIZE"]
-        os.chdir(parent_dir)
+    orca_out = Path(scan_dir) / "orca.out"
+    if not orca_out.exists():
+        raise FileNotFoundError(f"Missing orca.out in {scan_dir}")
+    if not fragments:
+        df = _parse_orca_tddft_absorption_df(orca_out)
+    else:
+        parent_dir = Path.cwd()
+        os.chdir(scan_dir)
+        os.environ["OMP_STACKSIZE"] = "1500M"
+        try:
+            orcadir = os.environ.get("ORCADIR")
+            if not orcadir:
+                conv = shutil.which("orca_2mkl")
+                if conv:
+                    orcadir = str(Path(conv).parent)
+            if not orcadir:
+                raise RuntimeError("ORCADIR is not set and orca_2mkl not found on PATH; cannot run orca_2mkl.")
+            exit_code = os.system(f"{orcadir}/orca_2mkl orca -molden")
+            if exit_code != 0:
+                raise RuntimeError(f"orca_2mkl failed with exit code {exit_code}.")
+            if not Path("orca.molden.input").exists():
+                raise FileNotFoundError(f"Missing orca.molden.input in {scan_dir}")
+            get_full_ct_spectrum("orca.out", "orca.molden.input", fragments=fragments)
+            if not Path("IFCTmajor.txt").exists():
+                raise FileNotFoundError(f"Missing IFCTmajor.txt in {scan_dir}")
+            df = parse_ifct("IFCTmajor.txt", wide=True)
+        finally:
+            if "OMP_STACKSIZE" in os.environ:
+                del os.environ["OMP_STACKSIZE"]
+            os.chdir(parent_dir)
 
     threshold = float(min_oscillator_strength)
-    df = df[df["f"] > threshold]
-    return df
+    mask = df["f"] > threshold
+    if keep_states:
+        mask = mask | df["state"].isin({int(s) for s in keep_states})
+    return df[mask]
 
 
 def pick_iroot(

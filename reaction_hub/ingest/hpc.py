@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
+import gzip
+from pathlib import PurePosixPath
 import shlex
 
 from django.conf import settings
@@ -111,6 +114,190 @@ class SlurmSSHClient:
         path_q = shlex.quote(str(remote_path))
         return self.exec_checked(f"cat {path_q}")
 
+    def read_first_existing_text(self, remote_paths: list[str]) -> tuple[str, str] | None:
+        """Return (path, text) for the first existing remote file in one SSH call."""
+        unique = [str(p or "").strip() for p in dict.fromkeys(remote_paths) if str(p or "").strip()]
+        if not unique:
+            return None
+        marker = "__RH_FIRST_PATH__"
+        quoted = " ".join(shlex.quote(path) for path in unique)
+        cmd = (
+            f"for p in {quoted}; do "
+            f"if [ -f \"$p\" ]; then printf '{marker}|%s\\n' \"$p\"; cat -- \"$p\"; break; fi; "
+            "done"
+        )
+        out = str(self.exec_checked(cmd))
+        idx = out.find(f"{marker}|")
+        if idx < 0:
+            return None
+        body = out[idx + len(marker) + 1 :]
+        if "\n" not in body:
+            return body.strip(), ""
+        matched_path, content = body.split("\n", 1)
+        return matched_path.strip(), content
+
+    def discover_run_files(
+        self,
+        run_dir: str,
+        *,
+        include_evaluated_traj: bool = True,
+    ) -> dict[str, list[tuple[float | None, int | None, str]]]:
+        """Collect remote run output paths with mtime and byte size in one find call."""
+        buckets: dict[str, list[tuple[float | None, int | None, str]]] = {
+            "evaluated_traj": [],
+            "scan_endpoints_db": [],
+            "scan_plots": [],
+            "summary": [],
+            "orca_out": [],
+        }
+        run_dir_text = str(run_dir or "").strip()
+        if not run_dir_text:
+            return buckets
+
+        predicates = [
+            "-path '*/scan_endpoints.db'",
+            "-path '*/scan_plots/*.png'",
+            "-path '*/scan_plots/*.jpg'",
+            "-path '*/scan_plots/*.jpeg'",
+            "-path '*/scan_plots/*.svg'",
+            "-path '*/final_tddft_spectrum/*.png'",
+            "-path '*/final_tddft_spectrum/*.jpg'",
+            "-path '*/final_tddft_spectrum/*.jpeg'",
+            "-path '*/final_tddft_spectrum/*.svg'",
+            "-path '*/final_tddft_spectrum/*.csv'",
+            "-name 'reaction_hub_summary.json'",
+            "-name 'orca.out'",
+        ]
+        if include_evaluated_traj:
+            predicates.insert(0, "-path '*/active_learning/evaluated.traj'")
+        cmd = (
+            f"find {shlex.quote(run_dir_text)} -type f \\( "
+            + " -o ".join(predicates)
+            + " \\) -printf '%T@|%s|%p\\n' 2>/dev/null || true"
+        )
+        try:
+            out = str(self.exec_checked(cmd))
+        except Exception:
+            return buckets
+
+        for raw_line in out.splitlines():
+            line = raw_line.strip()
+            if not line or "|" not in line:
+                continue
+            parts = line.split("|", 2)
+            if len(parts) != 3:
+                continue
+            mtime_text, size_text, path_text = parts
+            path_text = path_text.strip()
+            if not path_text.startswith("/"):
+                continue
+            try:
+                mtime_val: float | None = float(mtime_text.strip())
+            except ValueError:
+                mtime_val = None
+            try:
+                size_val: int | None = int(size_text.strip())
+            except ValueError:
+                size_val = None
+            entry = (mtime_val, size_val, path_text)
+            posix_path = PurePosixPath(path_text)
+            name = posix_path.name
+            suffix = posix_path.suffix.lower()
+            if path_text.endswith("/active_learning/evaluated.traj"):
+                buckets["evaluated_traj"].append(entry)
+            elif name == "scan_endpoints.db":
+                buckets["scan_endpoints_db"].append(entry)
+            elif name == "reaction_hub_summary.json":
+                buckets["summary"].append(entry)
+            elif name == "orca.out":
+                buckets["orca_out"].append(entry)
+            elif (
+                "/scan_plots/" in path_text and suffix in {".png", ".jpg", ".jpeg", ".svg"}
+            ) or (
+                "/final_tddft_spectrum/" in path_text and suffix in {".png", ".jpg", ".jpeg", ".svg", ".csv"}
+            ):
+                buckets["scan_plots"].append(entry)
+
+        for rows in buckets.values():
+            rows.sort(key=lambda item: (-(item[0] or 0.0), item[2]))
+        return buckets
+
+    def read_files_bytes(self, remote_paths: list[str]) -> dict[str, bytes]:
+        """Fetch multiple remote files via batched gzip+base64 transfer."""
+        unique = [str(p or "").strip() for p in dict.fromkeys(remote_paths) if str(p or "").strip()]
+        if not unique:
+            return {}
+
+        results: dict[str, bytes] = {}
+        gz_start = "__RH_GZ_START__|"
+        gz_end = "__RH_GZ_END__"
+        b64_start = "__RH_B64_START__|"
+        b64_end = "__RH_B64_END__"
+
+        def _parse_batch_output(text: str) -> None:
+            current_path = ""
+            current_gzip = False
+            chunks: list[str] = []
+            for raw_line in text.splitlines():
+                line = raw_line.rstrip("\r")
+                if line.startswith(gz_start):
+                    current_path = line[len(gz_start) :].strip()
+                    current_gzip = True
+                    chunks = []
+                elif line.startswith(b64_start):
+                    current_path = line[len(b64_start) :].strip()
+                    current_gzip = False
+                    chunks = []
+                elif line in {gz_end, b64_end}:
+                    if current_path:
+                        encoded = "".join(chunks).strip()
+                        try:
+                            raw_bytes = base64.b64decode(encoded.encode("ascii"), validate=False) if encoded else b""
+                            results[current_path] = gzip.decompress(raw_bytes) if current_gzip else raw_bytes
+                        except Exception:
+                            pass
+                    current_path = ""
+                    chunks = []
+                elif current_path:
+                    chunks.append(line.strip())
+
+        chunk_size = 24
+        for start in range(0, len(unique), chunk_size):
+            batch = unique[start : start + chunk_size]
+            quoted = " ".join(shlex.quote(path) for path in batch)
+            cmd = (
+                "__rh_gz=0; if command -v gzip >/dev/null 2>&1; then __rh_gz=1; fi; "
+                f"for p in {quoted}; do "
+                "if [ -f \"$p\" ] && [ -r \"$p\" ]; then "
+                "if [ \"$__rh_gz\" -eq 1 ]; then "
+                f"printf '{gz_start}%s\\n' \"$p\"; "
+                "gzip -c -- \"$p\" | base64 | tr -d '\\n'; "
+                f"printf '\\n{gz_end}\\n'; "
+                "else "
+                f"printf '{b64_start}%s\\n' \"$p\"; "
+                "base64 < \"$p\" | tr -d '\\n'; "
+                f"printf '\\n{b64_end}\\n'; "
+                "fi; "
+                "fi; "
+                "done"
+            )
+            try:
+                _parse_batch_output(str(self.exec_checked(cmd)))
+            except Exception:
+                for path in batch:
+                    if path in results:
+                        continue
+                    try:
+                        single_cmd = (
+                            f"printf '{b64_start}%s\\n' {shlex.quote(path)}; "
+                            f"base64 < {shlex.quote(path)} | tr -d '\\n'; "
+                            f"printf '\\n{b64_end}\\n'"
+                        )
+                        _parse_batch_output(str(self.exec_checked(single_cmd)))
+                    except Exception:
+                        continue
+        return results
+
     def query_jobs(self, job_ids: list[str]) -> dict[str, dict]:
         if not job_ids:
             return {}
@@ -163,12 +350,13 @@ class SlurmSSHClient:
                 "exit_code": str(fields.get("ExitCode") or "").strip(),
             }
 
-        username_flag = f"-u {self._username}" if getattr(self, "_username", "") else ""
+        username_text = str(getattr(self, "username", "") or "").strip()
+        username_flag = f"-u {shlex.quote(username_text)}" if username_text else ""
         cmd = f"squeue {username_flag} -h -o '%i|%T|%M|%j|%Z'"
         out, err, code = self._run(cmd)
         if code != 0:
             id_csv = ",".join(sorted(set(job_ids)))
-            cmd = f"squeue -h -o '%i|%T|%M|%j|%Z' -j {id_csv}"
+            cmd = f"squeue -h -o '%i|%T|%M|%j|%Z' -j {shlex.quote(id_csv)}"
             out, err, code = self._run(cmd)
             if code != 0:
                 combined_error = "\n".join(part for part in (str(err or "").strip(), str(out or "").strip()) if part)
@@ -191,14 +379,26 @@ class SlurmSSHClient:
 
         missing = [jid for jid in job_ids if jid not in snapshots]
         if missing:
-            sacct_cmd = f"sacct {username_flag} -n -P -X -o JobID,State,Elapsed,JobName,WorkDir,ExitCode"
-            sacct_out, _sacct_err, sacct_code = self._run(sacct_cmd)
-            if sacct_code != 0:
-                missing_csv = ",".join(sorted(set(missing)))
-                sacct_cmd = f"sacct -n -P -j {missing_csv} -o JobID,State,Elapsed,JobName,WorkDir,ExitCode"
+            missing_csv = ",".join(sorted({str(jid).strip() for jid in missing if str(jid).strip()}))
+            sacct_cmd = (
+                f"sacct -n -P -X -j {shlex.quote(missing_csv)} "
+                "-o JobID,State,Elapsed,JobName,WorkDir,ExitCode"
+            )
+            sacct_out, sacct_err, sacct_code = self._run(sacct_cmd)
+            sacct_err_lower = f"{sacct_err}\n{sacct_out}".lower()
+            sacct_disabled = (
+                sacct_code == 127
+                or "accounting storage is disabled" in sacct_err_lower
+                or "command not found" in sacct_err_lower
+            )
+            if sacct_code != 0 and missing_csv and not sacct_disabled:
+                sacct_cmd = (
+                    f"sacct -n -P -j {shlex.quote(missing_csv)} "
+                    "-o JobID,State,Elapsed,JobName,WorkDir,ExitCode"
+                )
                 sacct_out, _sacct_err, sacct_code = self._run(sacct_cmd)
-                if sacct_code != 0:
-                    sacct_out = ""
+            if sacct_code != 0:
+                sacct_out = ""
             missing_set = set(missing)
             selected_rows: dict[str, tuple[tuple[int, int], dict[str, str]]] = {}
 
@@ -254,25 +454,34 @@ class SlurmSSHClient:
                 snapshots[base_job_id] = payload
 
             unresolved_job_ids = [job_id for job_id in missing if job_id not in snapshots]
-            for unresolved_job_id in unresolved_job_ids:
-                scontrol_cmd = f"scontrol -o show job {shlex.quote(unresolved_job_id)}"
+            if len(unresolved_job_ids) == 1:
+                scontrol_cmd = f"scontrol -o show job {shlex.quote(unresolved_job_ids[0])}"
                 scontrol_out, _scontrol_err, scontrol_code = self._run(scontrol_cmd)
-                if scontrol_code != 0:
+                scontrol_lines = scontrol_out.splitlines() if scontrol_code == 0 else []
+            elif unresolved_job_ids:
+                quoted_ids = " ".join(shlex.quote(jid) for jid in unresolved_job_ids)
+                scontrol_cmd = (
+                    f"for jid in {quoted_ids}; do "
+                    "scontrol -o show job \"$jid\" 2>/dev/null || true; done"
+                )
+                scontrol_out, _scontrol_err, scontrol_code = self._run(scontrol_cmd)
+                scontrol_lines = scontrol_out.splitlines() if scontrol_code == 0 else []
+            else:
+                scontrol_lines = []
+            for line in scontrol_lines:
+                snapshot = _parse_scontrol_snapshot(line)
+                if not snapshot:
                     continue
-                for line in scontrol_out.splitlines():
-                    snapshot = _parse_scontrol_snapshot(line)
-                    if not snapshot:
-                        continue
-                    matching_job_ids = [
-                        candidate
-                        for candidate in _sacct_job_id_candidates(snapshot.get("job_id", ""))
-                        if candidate in missing_set
-                    ]
-                    if not matching_job_ids:
-                        continue
-                    base_job_id = matching_job_ids[0]
+                matching_job_ids = [
+                    candidate
+                    for candidate in _sacct_job_id_candidates(snapshot.get("job_id", ""))
+                    if candidate in missing_set
+                ]
+                if not matching_job_ids:
+                    continue
+                base_job_id = matching_job_ids[0]
+                if base_job_id not in snapshots:
                     snapshot["job_id"] = base_job_id
                     snapshots[base_job_id] = snapshot
-                    break
 
         return snapshots

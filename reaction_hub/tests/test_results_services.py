@@ -1154,3 +1154,45 @@ def test_build_results_dashboard_excludes_coadsorbate_screening_runs():
 
     assert run_system.pk in row_ids
     assert run_cads.pk not in row_ids
+
+
+@pytest.mark.django_db
+def test_upsert_adsorption_energy_matches_cluster_charge():
+    profile = CalculationSettingsProfile.objects.create(name="svc_profile_charge_match")
+    workflow = WorkflowDefinition.objects.create(name="svc_wf_charge_match", code_path="x.py")
+    adsorbate = ReferenceAdsorbate.objects.create(name="NO2_chg", formula="NO2", charge=0, settings_profile=profile)
+    nano_q0 = ReferenceNanocluster.objects.create(name="Au20_q0_chg", composition="Au20", charge=0, settings_profile=profile)
+    nano_qp1 = ReferenceNanocluster.objects.create(name="Au20_qp1_chg", composition="Au20", charge=1, settings_profile=profile)
+
+    def _make_run(name: str, formula: str, energy: float, *, ref_ads=None, ref_nano=None, charge=0):
+        run = WorkflowRun.objects.create(
+            workflow=workflow,
+            run_name=name,
+            status="completed",
+            working_directory=f"/tmp/{name}",
+            settings_profile=profile,
+            reference_adsorbate=ref_ads,
+            reference_nanocluster=ref_nano,
+            metadata={"submission": {"system_charge": charge}, "structure": {"formula": formula}},
+        )
+        ComputedProperty.objects.create(
+            workflow_run=run,
+            name="final_single_point_energy_eV",
+            unit="eV",
+            value_float=energy,
+        )
+        return run
+
+    _make_run("no2_ref_chg", "NO2", -5000.0, ref_ads=adsorbate, charge=0)
+    run_q0 = _make_run("au20_q0_ref_chg", "Au20", -73696.0, ref_nano=nano_q0, charge=0)
+    run_qp1 = _make_run("au20_qp1_ref_chg", "Au20", -73689.0, ref_nano=nano_qp1, charge=1)
+    sys_q0 = _make_run("au20no2_q0_chg", "Au20NO2", -78697.0, charge=0)
+    sys_qp1 = _make_run("au20no2_qp1_chg", "Au20NO2", -78690.5, charge=1)
+
+    res_q0 = upsert_adsorption_energy_for_run(sys_q0)
+    res_qp1 = upsert_adsorption_energy_for_run(sys_qp1)
+
+    assert res_q0 is not None and res_q0.metadata["cluster_run_id"] == run_q0.pk
+    assert res_q0.adsorption_energy_eV == Decimal("-1.000000")
+    assert res_qp1 is not None and res_qp1.metadata["cluster_run_id"] == run_qp1.pk
+    assert res_qp1.adsorption_energy_eV == Decimal("-1.500000")
